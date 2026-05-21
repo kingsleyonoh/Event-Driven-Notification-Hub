@@ -71,6 +71,7 @@ describe('setupPersonalTenant', () => {
     expect(names).toContain('deploy-completed-telegram');
     expect(names).toContain('alert-triggered-email');
     expect(names).toContain('alert-triggered-telegram');
+    expect(names).toContain('recurring-checkpoint-occurrence-email');
     expect(names).toContain('__digest');
   });
 
@@ -86,6 +87,30 @@ describe('setupPersonalTenant', () => {
     expect(pairs).toContain('deploy.completed:telegram');
     expect(pairs).toContain('alert.triggered:email');
     expect(pairs).toContain('alert.triggered:telegram');
+    expect(pairs).toContain('recurring_checkpoint.occurrence_generated:email');
+  });
+
+  it('creates a recurring checkpoint email rule addressed from event payload', async () => {
+    const [rule] = await db
+      .select()
+      .from(notificationRules)
+      .where(eq(notificationRules.eventType, 'recurring_checkpoint.occurrence_generated'));
+
+    expect(rule).toBeDefined();
+    expect(rule.tenantId).toBe(TENANT_ID);
+    expect(rule.channel).toBe('email');
+    expect(rule.recipientType).toBe('event_field');
+    expect(rule.recipientValue).toBe('recipientEmail');
+
+    const [template] = await db
+      .select()
+      .from(templates)
+      .where(eq(templates.id, rule.templateId));
+
+    expect(template.name).toBe('recurring-checkpoint-occurrence-email');
+    expect(template.subject).toBe('[Portal] Recurring checkpoint due: {{title}}');
+    expect(template.body).toContain('Recurring checkpoint generated');
+    expect(template.bodyText).toContain('View in Portal: {{portalUrl}}');
   });
 
   it('creates user preferences with the provided email', async () => {
@@ -110,13 +135,13 @@ describe('setupPersonalTenant', () => {
       .select()
       .from(templates)
       .where(eq(templates.tenantId, TENANT_ID));
-    expect(tpls.length).toBe(6);
+    expect(tpls.length).toBe(7);
 
     const rules = await db
       .select()
       .from(notificationRules)
       .where(eq(notificationRules.tenantId, TENANT_ID));
-    expect(rules.length).toBe(5);
+    expect(rules.length).toBe(6);
 
     const prefs = await db
       .select()
