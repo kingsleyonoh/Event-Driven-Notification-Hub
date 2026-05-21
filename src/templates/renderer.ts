@@ -75,27 +75,42 @@ export function renderSubjectAndBody(
 }
 
 function normalizeRenderPayload(payload: RenderPayload): RenderPayload {
-  if (!isCapacityPayload(payload)) return payload;
-  const stateKey = capacityStateKey(payload);
-  if (!stateKey) return payload;
+  const basePayload = normalizeBrandPayload(payload);
+  if (!isCapacityPayload(basePayload)) return basePayload;
+  const stateKey = capacityStateKey(basePayload);
+  if (!stateKey) return basePayload;
 
-  const unit = unitLabel(payload);
-  const balance = capacityBalance(payload, unit);
+  const unit = unitLabel(basePayload);
+  const balance = capacityBalance(basePayload, unit);
   const colors = CAPACITY_COLORS[stateKey] ?? CAPACITY_COLORS.normal;
 
   return {
-    ...payload,
-    unitLabel: payload.unitLabel ?? unit,
+    ...basePayload,
+    unitLabel: basePayload.unitLabel ?? unit,
     statusLabel: readableState(stateKey),
     warningState: readableState(stateKey),
     thresholdKey: readableState(stateKey),
     balanceLabel: balance.label,
     balanceValue: balance.value,
-    stateAccentColor: payload.stateAccentColor ?? colors.accent,
-    stateBackgroundColor: payload.stateBackgroundColor ?? colors.background,
-    stateBorderColor: payload.stateBorderColor ?? colors.border,
-    stateTextColor: payload.stateTextColor ?? colors.text,
-    ctaColor: payload.ctaColor ?? colors.cta,
+    stateAccentColor: basePayload.stateAccentColor ?? colors.accent,
+    stateBackgroundColor: basePayload.stateBackgroundColor ?? colors.background,
+    stateBorderColor: basePayload.stateBorderColor ?? colors.border,
+    stateTextColor: basePayload.stateTextColor ?? colors.text,
+    ctaColor: basePayload.ctaColor ?? colors.cta,
+  };
+}
+
+function normalizeBrandPayload(payload: RenderPayload): RenderPayload {
+  return {
+    ...payload,
+    brandColor: payload.brandColor ?? '#111111',
+    accentColor: payload.accentColor ?? '#111111',
+    buttonColor: payload.buttonColor ?? '#111111',
+    borderAccentColor: payload.borderAccentColor ?? '#111111',
+    mutedTextColor: payload.mutedTextColor ?? '#4b5563',
+    ctaLabel: payload.ctaLabel ?? 'View and reply in Portal',
+    footerText:
+      payload.footerText ?? 'Please reply in the Portal so the thread stays attached to the project.',
   };
 }
 
