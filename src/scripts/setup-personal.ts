@@ -97,7 +97,15 @@ async function upsertTenant(db: Database, env: PersonalEnv): Promise<string> {
 
 // ─── Templates ──────────────────────────────────────────────────────
 
-const TEMPLATE_DEFS = [
+interface TemplateDef {
+  name: string;
+  channel: 'email' | 'telegram';
+  subject: string | null;
+  body: string;
+  bodyText?: string;
+}
+
+const TEMPLATE_DEFS: TemplateDef[] = [
   {
     name: 'task-assigned-email',
     channel: 'email' as const,
@@ -129,6 +137,33 @@ const TEMPLATE_DEFS = [
     body: '🚨 {{alert.name}}: {{alert.message}}',
   },
   {
+    name: 'recurring-checkpoint-occurrence-email',
+    channel: 'email' as const,
+    subject: '[Portal] Recurring checkpoint due: {{title}}',
+    body: [
+      '<h2 style="margin:0 0 12px;color:#111111;">Recurring checkpoint generated</h2>',
+      '<p><strong>Project:</strong> {{projectName}}</p>',
+      '<p><strong>Checkpoint:</strong> {{title}}</p>',
+      '{{#if scheduledFor}}<p><strong>Scheduled for:</strong> {{scheduledFor}}</p>{{/if}}',
+      '{{#if medium}}<p><strong>Medium:</strong> {{medium}}</p>{{/if}}',
+      '{{#if agendaTemplate}}<p><strong>Agenda:</strong></p><pre style="white-space:pre-wrap;font-family:inherit;">{{agendaTemplate}}</pre>{{/if}}',
+      '{{#if portalUrl}}<p><a href="{{portalUrl}}" style="display:inline-block;background:#111111;color:#ffffff;text-decoration:none;padding:10px 14px;border-radius:6px;">View in Portal</a></p>{{/if}}',
+    ].join('\n'),
+    bodyText: [
+      'Recurring checkpoint generated.',
+      '',
+      'Project: {{projectName}}',
+      'Checkpoint: {{title}}',
+      '{{#if scheduledFor}}Scheduled for: {{scheduledFor}}{{/if}}',
+      '{{#if medium}}Medium: {{medium}}{{/if}}',
+      '{{#if agendaTemplate}}',
+      'Agenda:',
+      '{{agendaTemplate}}',
+      '{{/if}}',
+      '{{#if portalUrl}}View in Portal: {{portalUrl}}{{/if}}',
+    ].join('\n'),
+  },
+  {
     name: '__digest',
     channel: 'email' as const,
     subject: 'Your notification digest',
@@ -152,6 +187,7 @@ async function upsertTemplates(db: Database): Promise<number> {
           channel: def.channel,
           subject: def.subject,
           body: def.body,
+          bodyText: def.bodyText ?? null,
           updatedAt: new Date(),
         })
         .where(eq(templates.id, existing.id));
@@ -162,6 +198,7 @@ async function upsertTemplates(db: Database): Promise<number> {
         channel: def.channel,
         subject: def.subject,
         body: def.body,
+        bodyText: def.bodyText ?? null,
       });
     }
     count++;
@@ -183,6 +220,11 @@ const RULE_DEFS: RuleDef[] = [
   { eventType: 'deploy.completed', channel: 'telegram', templateName: 'deploy-completed-telegram' },
   { eventType: 'alert.triggered', channel: 'email', templateName: 'alert-triggered-email' },
   { eventType: 'alert.triggered', channel: 'telegram', templateName: 'alert-triggered-telegram' },
+  {
+    eventType: 'recurring_checkpoint.occurrence_generated',
+    channel: 'email',
+    templateName: 'recurring-checkpoint-occurrence-email',
+  },
 ];
 
 async function upsertRules(db: Database): Promise<number> {
@@ -213,7 +255,12 @@ async function upsertRules(db: Database): Promise<number> {
     if (existing) {
       await db
         .update(notificationRules)
-        .set({ templateId, updatedAt: new Date() })
+        .set({
+          templateId,
+          recipientType: 'event_field',
+          recipientValue: recipientValueForRule(def.eventType),
+          updatedAt: new Date(),
+        })
         .where(eq(notificationRules.id, existing.id));
     } else {
       await db.insert(notificationRules).values({
@@ -222,12 +269,18 @@ async function upsertRules(db: Database): Promise<number> {
         channel: def.channel,
         templateId,
         recipientType: 'event_field',
-        recipientValue: 'recipient.id',
+        recipientValue: recipientValueForRule(def.eventType),
       });
     }
     count++;
   }
   return count;
+}
+
+function recipientValueForRule(eventType: string): string {
+  return eventType === 'recurring_checkpoint.occurrence_generated'
+    ? 'recipientEmail'
+    : 'recipient.id';
 }
 
 // ─── Preferences ────────────────────────────────────────────────────
