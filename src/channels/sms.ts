@@ -4,14 +4,14 @@ import type { DispatchResult } from './dispatcher.js';
 const logger = createLogger('sms');
 
 export async function sendSms(
-  to: string,
-  body: string,
+  _to: string,
+  _body: string,
   metadata: { tenantId: string; notificationId: string },
 ): Promise<DispatchResult> {
-  logger.info(
-    { to, body, tenantId: metadata.tenantId, notificationId: metadata.notificationId },
-    'SMS sent (stub — no real delivery)',
+  logger.warn(
+    { tenantId: metadata.tenantId, notificationId: metadata.notificationId },
+    'SMS channel is not configured — skipping delivery',
   );
 
-  return { success: true };
+  return { success: false, error: 'SMS channel is not configured' };
 }

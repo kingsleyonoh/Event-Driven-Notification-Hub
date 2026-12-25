@@ -8,7 +8,7 @@ import {
 import { notifications } from '../db/schema.js';
 import { matchRules, resolveRecipient } from './router.js';
 import { processNotification } from '../processor/pipeline.js';
-import type { KafkaEvent } from './kafka.js';
+import type { KafkaEvent } from './types.js';
 
 // Mock email — third-party API
 vi.mock('../channels/email.js', () => ({

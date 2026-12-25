@@ -1,14 +1,22 @@
-import { eq, and, lt, isNull, or, sql } from 'drizzle-orm';
-import { heartbeats } from '../db/schema.js';
-import { publishEvent } from '../consumer/producer.js';
+import { eq, and, isNull, or, sql } from 'drizzle-orm';
+import { heartbeats, tenants } from '../db/schema.js';
+import { matchRules, resolveRecipient } from '../consumer/router.js';
+import { processNotification } from '../processor/pipeline.js';
+import type { DispatchConfig } from '../channels/dispatcher.js';
 import { createLogger } from '../lib/logger.js';
 import type { Database } from '../db/client.js';
 
 const logger = createLogger('heartbeat-checker');
 
+export interface HeartbeatCheckConfig {
+  dedupWindowMinutes?: number;
+  digestSchedule?: 'hourly' | 'daily' | 'weekly';
+  dispatch?: DispatchConfig;
+}
+
 export async function checkStaleHeartbeats(
   db: Database,
-  kafkaBrokers: string[],
+  config: HeartbeatCheckConfig = {},
 ): Promise<number> {
   // Find heartbeats where:
   //   enabled = true
@@ -32,8 +40,7 @@ export async function checkStaleHeartbeats(
 
   for (const hb of stale) {
     const eventId = `hb-stale-${hb.id}-${Date.now()}`;
-
-    await publishEvent(kafkaBrokers, 'events.notifications', eventId, {
+    const event = {
       tenant_id: hb.tenantId,
       event_type: 'heartbeat.stale',
       event_id: eventId,
@@ -43,7 +50,31 @@ export async function checkStaleHeartbeats(
         interval_minutes: hb.intervalMinutes,
       },
       timestamp: new Date().toISOString(),
-    });
+    };
+
+    const [tenant] = await db
+      .select({ config: tenants.config, enabled: tenants.enabled })
+      .from(tenants)
+      .where(eq(tenants.id, hb.tenantId))
+      .limit(1);
+
+    if (tenant?.enabled) {
+      const rules = await matchRules(db, hb.tenantId, 'heartbeat.stale');
+      const tenantConfig = (tenant.config as Record<string, unknown> | null) ?? null;
+      const pipelineCfg = {
+        dedupWindowMinutes: config.dedupWindowMinutes ?? 60,
+        digestSchedule: config.digestSchedule ?? 'daily',
+        dispatch: { ...config.dispatch, tenantConfig },
+        tenantConfig,
+      };
+
+      for (const rule of rules) {
+        const recipient = resolveRecipient(rule.recipientType, rule.recipientValue, event.payload);
+        if (recipient) {
+          await processNotification(db, event, rule, recipient, pipelineCfg);
+        }
+      }
+    }
 
     await db
       .update(heartbeats)

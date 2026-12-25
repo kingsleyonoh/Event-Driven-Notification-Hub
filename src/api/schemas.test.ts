@@ -398,4 +398,42 @@ describe('tenantChannelConfigSchema — full top-level validation', () => {
     });
     expect(result.success).toBe(false);
   });
+
+  it('rejects unsafe deliveryCallbackUrl values (SSRF guard)', () => {
+    for (const url of [
+      'http://docs.klevar.ai/hook',
+      'https://127.0.0.1/hook',
+      'https://169.254.169.254/latest/meta-data/',
+      'https://shared-vpn:9000/v1/openvpn/status',
+      'https://localhost/hook',
+    ]) {
+      const result = tenantChannelConfigSchema.safeParse({
+        channels: {
+          email: { apiKey: 're_test', from: 'noreply@example.com', deliveryCallbackUrl: url },
+        },
+      });
+      expect(result.success, `expected ${url} to be rejected`).toBe(false);
+    }
+
+    const ok = tenantChannelConfigSchema.safeParse({
+      channels: {
+        email: {
+          apiKey: 're_test',
+          from: 'noreply@example.com',
+          deliveryCallbackUrl: 'https://docs.klevar.ai/api/webhooks/notification-hub',
+        },
+      },
+    });
+    expect(ok.success).toBe(true);
+  });
+
+  it('rejects x-hub-* headers case-insensitively in createTemplateSchema', () => {
+    const res = createTemplateSchema.safeParse({
+      name: 'spoof',
+      channel: 'email',
+      body: 'hi',
+      headers: { 'x-hub-tenant-id': 'other-tenant' },
+    });
+    expect(res.success).toBe(false);
+  });
 });

@@ -223,4 +223,57 @@ describe('Rules CRUD API', () => {
 
     expect(response.statusCode).toBe(401);
   });
+
+  it('POST /api/rules — rejects template owned by another tenant (404)', async () => {
+    const otherTenant = await createTestTenant(db);
+    const otherTemplate = await createTestTemplate(db, otherTenant.id);
+
+    try {
+      const app = await buildTestApp();
+      const response = await app.inject({
+        method: 'POST',
+        url: '/api/rules',
+        headers: headers(),
+        payload: {
+          event_type: 'cross.tenant.create',
+          channel: 'email',
+          template_id: otherTemplate.id,
+          recipient_type: 'static',
+          recipient_value: 'victim@example.com',
+        },
+      });
+
+      expect(response.statusCode).toBe(404);
+      expect(response.json().error.code).toBe('NOT_FOUND');
+    } finally {
+      await cleanupTestData(db, otherTenant.id);
+    }
+  });
+
+  it('PUT /api/rules/:id — rejects updating rule to another tenant template (404)', async () => {
+    const otherTenant = await createTestTenant(db);
+    const otherTemplate = await createTestTemplate(db, otherTenant.id);
+    const ownedRule = await createTestRule(db, tenant.id, template.id, {
+      eventType: 'cross.tenant.update',
+      recipientType: 'static',
+      recipientValue: 'owner@example.com',
+    });
+
+    try {
+      const app = await buildTestApp();
+      const response = await app.inject({
+        method: 'PUT',
+        url: `/api/rules/${ownedRule.id}`,
+        headers: headers(),
+        payload: {
+          template_id: otherTemplate.id,
+        },
+      });
+
+      expect(response.statusCode).toBe(404);
+      expect(response.json().error.code).toBe('NOT_FOUND');
+    } finally {
+      await cleanupTestData(db, otherTenant.id);
+    }
+  });
 });

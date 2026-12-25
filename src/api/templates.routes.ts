@@ -165,7 +165,9 @@ export const templatesRoutes = fp<TemplatesRoutesOptions>(async (app, opts) => {
   });
 
   // POST /api/templates/:id/preview
-  app.post<{ Params: { id: string } }>('/api/templates/:id/preview', async (request) => {
+  app.post<{ Params: { id: string } }>('/api/templates/:id/preview', {
+    config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
+  }, async (request) => {
     const parsed = previewTemplateSchema.safeParse(request.body);
     if (!parsed.success) {
       throw new ValidationError('Invalid preview data', parsed.error.issues.map((i) => i.message));

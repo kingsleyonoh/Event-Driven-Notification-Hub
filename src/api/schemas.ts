@@ -1,4 +1,5 @@
 import { z } from 'zod/v4';
+import { validateOutboundUrlSync } from '../lib/ssrf.js';
 
 // ─── Shared enums ────────────────────────────────────────────────────
 
@@ -48,7 +49,21 @@ export const emailChannelConfigSchema = z
     replyTo: z.string().email().optional(),
     // Phase 7 H4 — tenant-supplied URL that the Hub POSTs delivery
     // callbacks to (HMAC-signed via `tenants.delivery_callback_secret`).
-    deliveryCallbackUrl: z.string().url().optional(),
+    // Enforces HTTPS + non-private/non-internal URLs at write time (SSRF guard).
+    deliveryCallbackUrl: z
+      .string()
+      .url()
+      .superRefine((val, ctx) => {
+        try {
+          validateOutboundUrlSync(val);
+        } catch (err) {
+          ctx.addIssue({
+            code: 'custom',
+            message: err instanceof Error ? err.message : 'Invalid deliveryCallbackUrl',
+          });
+        }
+      })
+      .optional(),
     // Phase 7 H5 — when true, the Hub logs outgoing email at info level
     // and skips the Resend send. Notifications land as `sent_sandbox`.
     // Default behavior when the field is absent is equivalent to `false`
@@ -191,6 +206,7 @@ export const attachmentConfigEntrySchema = z
   .object({
     filename_template: z.string().min(1),
     url_field: z.string().min(1),
+    optional: z.boolean().optional(),
   })
   .strict();
 
@@ -204,7 +220,16 @@ export const attachmentsConfigSchema = z
 // Header names must match RFC-822 token (`A-Z`, `a-z`, `0-9`, `-`).
 // Values are Handlebars template strings (rendered per-event).
 // Reserved names that Resend manages — overriding could break delivery.
-const RESERVED_HEADER_NAMES = ['content-type', 'from', 'to', 'subject'] as const;
+const RESERVED_HEADER_NAMES = [
+  'content-type',
+  'from',
+  'to',
+  'subject',
+  'bcc',
+  'cc',
+  'reply-to',
+  'return-path',
+] as const;
 const HEADER_NAME_REGEX = /^[A-Za-z0-9-]+$/;
 
 export const headersSchema = z
@@ -214,10 +239,14 @@ export const headersSchema = z
   .superRefine((val, ctx) => {
     if (val == null) return;
     for (const name of Object.keys(val)) {
-      if (RESERVED_HEADER_NAMES.includes(name.toLowerCase() as (typeof RESERVED_HEADER_NAMES)[number])) {
+      const lower = name.toLowerCase();
+      if (
+        lower.startsWith('x-hub-') ||
+        RESERVED_HEADER_NAMES.includes(lower as (typeof RESERVED_HEADER_NAMES)[number])
+      ) {
         ctx.addIssue({
           code: 'custom',
-          message: `Header name '${name}' is reserved by Resend; cannot override`,
+          message: `Header name '${name}' is reserved by Resend or Notification Hub; cannot override`,
           path: [name],
         });
       }

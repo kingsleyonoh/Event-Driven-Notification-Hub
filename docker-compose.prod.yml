@@ -4,13 +4,34 @@ services:
     container_name: notification-hub
     restart: unless-stopped
     env_file: .env
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     deploy:
       resources:
         limits:
-          memory: 128M
+          memory: 256M
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:' + (process.env.PORT || 3847) + '/api/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     labels:
       - "traefik.enable=true"
+      - "traefik.http.routers.notification-hub.entrypoints=websecure"
       - "traefik.http.routers.notification-hub.rule=Host(`notify.kingsleyonoh.com`)"
+      - "traefik.http.routers.notification-hub.tls=true"
       - "traefik.http.routers.notification-hub.tls.certresolver=letsencrypt"
       - "traefik.http.services.notification-hub.loadbalancer.server.port=3847"
     networks:

@@ -43,8 +43,8 @@ export function resolveTenantEventsRateLimit(
 
 export const rateLimiterPlugin = fp(async (app) => {
   await app.register(rateLimit, {
-    global: false,
-    max: 200,
+    global: true,
+    max: 120,
     timeWindow: '1 minute',
   });
 });

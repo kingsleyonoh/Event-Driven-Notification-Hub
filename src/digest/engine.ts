@@ -1,8 +1,17 @@
-import { eq, and, lte, sql } from 'drizzle-orm';
-import { digestQueue, notifications, templates, notificationRules, userPreferences } from '../db/schema.js';
+import { eq, and, lte, inArray, sql } from 'drizzle-orm';
+import {
+  digestQueue,
+  notifications,
+  templates,
+  tenants,
+  notificationRules,
+  userPreferences,
+} from '../db/schema.js';
 import { renderSubjectAndBody, renderTemplate } from '../templates/renderer.js';
 import { sendEmail, type EmailConfig } from '../channels/email.js';
 import { sendTelegram, type TelegramConfig } from '../channels/telegram.js';
+import { resolveTenantChannelConfig } from '../lib/channel-config.js';
+import { isSuppressed } from '../processor/suppression.js';
 import { createLogger } from '../lib/logger.js';
 import type { Database } from '../db/client.js';
 
@@ -22,9 +31,9 @@ interface DigestItem {
 
 /**
  * Phase 7 7b — extended digest options. `telegramConfig` enables per-channel
- * telegram digests. When omitted, telegram-channel digest items are skipped
- * (legacy email-only behavior preserved). Locale is derived from each batch's
- * first notification's `payload.locale` field with `'en'` fallback.
+ * telegram digests when the tenant does not configure its own telegram channel.
+ * Locale is derived from each batch's first notification's `payload.locale`
+ * field with `'en'` fallback.
  */
 export interface DigestOptions {
   telegramConfig?: TelegramConfig;
@@ -66,6 +75,9 @@ export async function processDigestQueue(
     groups.get(key)!.push(row);
   }
 
+  // Cache tenant configs across groups in this sweep
+  const tenantConfigCache = new Map<string, Record<string, unknown> | null>();
+
   let digestsSent = 0;
 
   for (const [, items] of groups) {
@@ -73,7 +85,6 @@ export async function processDigestQueue(
     const channelEnum = channel as ChannelEnum;
 
     // 3. Derive locale from the first notification's payload (Phase 7 7b — locale variants).
-    // Fall back to 'en' when payload.locale is absent or non-string.
     const locale = pickLocale(items[0].payload);
 
     // 4. Look up __digest template for this channel + locale. Fall back to 'en'
@@ -102,6 +113,35 @@ export async function processDigestQueue(
       continue;
     }
 
+    // 5.5 Enforce tenant_suppressions before sending digest (non-in_app channels)
+    if (channel !== 'in_app' && (await isSuppressed(db, tenantId, recipient))) {
+      logger.info(
+        { tenantId, userId, channel, recipient },
+        'digest skipped — recipient is suppressed',
+      );
+      await markNotificationsSkipped(
+        db,
+        items.map((i) => i.notificationId),
+        'suppressed',
+      );
+      await markQueueSent(db, items.map((i) => i.queueId));
+      continue;
+    }
+
+    // 5.6 Load tenant config so sandbox: true and per-tenant channel credentials apply
+    if (!tenantConfigCache.has(tenantId)) {
+      const [tenant] = await db
+        .select({ config: tenants.config })
+        .from(tenants)
+        .where(eq(tenants.id, tenantId))
+        .limit(1);
+      tenantConfigCache.set(
+        tenantId,
+        (tenant?.config as Record<string, unknown> | null) ?? null,
+      );
+    }
+    const tenantConfig = tenantConfigCache.get(tenantId) ?? null;
+
     // 6. Render each child notification (best-effort — per-item failures soft-fall)
     const rendered = await renderChildren(db, items.slice(0, MAX_PER_DIGEST), channel);
 
@@ -120,12 +160,32 @@ export async function processDigestQueue(
       : `Your digest (${items.length} notifications)`;
     const digestBody = renderTemplate(digestTmpl.body, context);
 
-    // 8. Dispatch via the channel-appropriate handler
-    const result = await dispatchDigest(channel, recipient, digestSubject, digestBody, emailConfig, options);
+    // 8. Dispatch via the channel-appropriate handler, honoring tenant config (including sandbox: true)
+    const effectiveEmailConfig = resolveDigestEmailConfig(tenantConfig, emailConfig);
+    const effectiveTelegramConfig = resolveDigestTelegramConfig(tenantConfig, options.telegramConfig);
+
+    const result = await dispatchDigest(
+      channel,
+      recipient,
+      digestSubject,
+      digestBody,
+      effectiveEmailConfig,
+      { telegramConfig: effectiveTelegramConfig },
+    );
 
     if (result.success) {
       digestsSent++;
-      logger.info({ tenantId, userId, channel, locale, count: items.length }, 'digest sent');
+      const notifStatus: 'sent' | 'sent_sandbox' =
+        result.sandbox === true ? 'sent_sandbox' : 'sent';
+      await markNotificationsStatus(
+        db,
+        items.map((i) => i.notificationId),
+        notifStatus,
+      );
+      logger.info(
+        { tenantId, userId, channel, locale, count: items.length, sandbox: result.sandbox === true },
+        result.sandbox === true ? 'digest sandboxed' : 'digest sent',
+      );
     } else if (result.skipped) {
       logger.info({ tenantId, userId, channel, reason: result.error }, 'digest skipped (channel unsupported)');
     } else {
@@ -137,6 +197,36 @@ export async function processDigestQueue(
   }
 
   return digestsSent;
+}
+
+function resolveDigestEmailConfig(
+  tenantConfig: Record<string, unknown> | null,
+  fallbackEmailConfig: EmailConfig,
+): EmailConfig {
+  if (tenantConfig) {
+    const tenantEmail = resolveTenantChannelConfig(tenantConfig, 'email');
+    if (tenantEmail) {
+      const { fromDomains: _fromDomains, ...rest } = tenantEmail as unknown as EmailConfig & {
+        fromDomains?: unknown;
+      };
+      void _fromDomains;
+      return rest;
+    }
+  }
+  return fallbackEmailConfig;
+}
+
+function resolveDigestTelegramConfig(
+  tenantConfig: Record<string, unknown> | null,
+  fallbackTelegramConfig?: TelegramConfig,
+): TelegramConfig | undefined {
+  if (tenantConfig) {
+    const tenantTelegram = resolveTenantChannelConfig(tenantConfig, 'telegram');
+    if (tenantTelegram) {
+      return tenantTelegram as unknown as TelegramConfig;
+    }
+  }
+  return fallbackTelegramConfig;
 }
 
 function pickLocale(payload: Record<string, unknown> | null): string {
@@ -197,9 +287,6 @@ function pickRecipient(
     case 'telegram':
       return prefs.telegramChatId ?? null;
     default:
-      // sms / in_app intentionally unsupported for digests in 7b scope.
-      // sms is a stub channel; in_app uses live WebSocket which doesn't
-      // fit the "batch-and-send" digest model. Future work.
       return null;
   }
 }
@@ -220,7 +307,13 @@ async function renderChildren(
       .select({ subject: templates.subject, body: templates.body })
       .from(notificationRules)
       .innerJoin(templates, eq(notificationRules.templateId, templates.id))
-      .where(eq(notificationRules.id, item.ruleId));
+      .where(
+        and(
+          eq(notificationRules.id, item.ruleId),
+          eq(notificationRules.tenantId, item.tenantId),
+          eq(templates.tenantId, item.tenantId),
+        ),
+      );
 
     if (!ruleTmpl) {
       out.push({ subject: null, body: '(template missing)', event_type: item.eventType, channel: digestChannel, created_at: new Date().toISOString() });
@@ -248,10 +341,10 @@ async function dispatchDigest(
   body: string,
   emailConfig: EmailConfig,
   options: DigestOptions,
-): Promise<{ success: boolean; skipped?: boolean; error?: string }> {
+): Promise<{ success: boolean; sandbox?: boolean; skipped?: boolean; error?: string }> {
   if (channel === 'email') {
     const result = await sendEmail(recipient, subject, body, emailConfig);
-    return { success: result.success, error: result.error };
+    return { success: result.success, sandbox: result.sandbox, error: result.error };
   }
   if (channel === 'telegram') {
     if (!options.telegramConfig) {
@@ -260,15 +353,38 @@ async function dispatchDigest(
     const result = await sendTelegram(recipient, subject, body, options.telegramConfig);
     return { success: result.success, error: result.error };
   }
-  // sms / in_app — out of scope for 7b digest improvements
   return { success: false, skipped: true, error: `digest channel "${channel}" unsupported` };
 }
 
 async function markQueueSent(db: Database, queueIds: string[]): Promise<void> {
-  for (const id of queueIds) {
-    await db
-      .update(digestQueue)
-      .set({ sent: true })
-      .where(eq(digestQueue.id, id));
-  }
+  if (queueIds.length === 0) return;
+  await db
+    .update(digestQueue)
+    .set({ sent: true })
+    .where(inArray(digestQueue.id, queueIds));
+}
+
+async function markNotificationsSkipped(
+  db: Database,
+  notificationIds: string[],
+  skipReason: string,
+): Promise<void> {
+  if (notificationIds.length === 0) return;
+  await db
+    .update(notifications)
+    .set({ status: 'skipped', skipReason })
+    .where(inArray(notifications.id, notificationIds));
+}
+
+async function markNotificationsStatus(
+  db: Database,
+  notificationIds: string[],
+  status: 'sent' | 'sent_sandbox',
+): Promise<void> {
+  if (notificationIds.length === 0) return;
+  const now = new Date();
+  await db
+    .update(notifications)
+    .set({ status, deliveredAt: now })
+    .where(inArray(notifications.id, notificationIds));
 }

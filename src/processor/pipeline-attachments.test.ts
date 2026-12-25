@@ -57,7 +57,7 @@ function makeEvent(overrides: Partial<{ event_id: string; payload: Record<string
     event_id: overrides.event_id ?? `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     payload: overrides.payload ?? {
       invoice_number: '1234',
-      pdf_url: 'https://signed.example.com/invoice-1234.pdf',
+      pdf_url: 'https://93.184.215.14/invoice-1234.pdf',
     },
     timestamp: new Date().toISOString(),
   };
@@ -93,8 +93,8 @@ describe('processNotification — attachments', () => {
 
     // Verify the URL was fetched
     expect(fetchMock).toHaveBeenCalledWith(
-      'https://signed.example.com/invoice-1234.pdf',
-      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      'https://93.184.215.14/invoice-1234.pdf',
+      expect.objectContaining({ signal: expect.any(AbortSignal), redirect: 'manual' }),
     );
 
     // Verify Resend received attachments in the right shape
@@ -147,6 +147,39 @@ describe('processNotification — attachments', () => {
     expect(notif.status).toBe('failed');
     expect(notif.errorMessage).toBeTruthy();
     expect(notif.errorMessage!.toLowerCase()).toContain('attachment');
+
+    vi.unstubAllGlobals();
+  });
+
+  it('sends email without attachments when pdf_url is empty string (CD-05)', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const event = makeEvent({
+      event_id: `empty-url-${Date.now()}`,
+      payload: { invoice_number: '5678', pdf_url: '' },
+    });
+
+    await processNotification(db, event, rule, 'customer@example.com', {
+      dedupWindowMinutes: 60,
+      digestSchedule: 'daily',
+      tenantConfig: {
+        channels: {
+          email: { apiKey: 're_test', from: 'noreply@test.com' },
+        },
+      },
+    });
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(mockResendSend).toHaveBeenCalledTimes(1);
+    const sendArgs = mockResendSend.mock.calls[0][0];
+    expect(sendArgs.attachments).toBeUndefined();
+
+    const [notif] = await db
+      .select()
+      .from(notifications)
+      .where(eq(notifications.eventId, event.event_id));
+    expect(notif.status).toBe('sent');
 
     vi.unstubAllGlobals();
   });

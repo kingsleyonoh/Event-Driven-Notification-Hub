@@ -7,7 +7,7 @@ import {
 } from '../test/factories.js';
 import { notifications } from '../db/schema.js';
 import { processNotification } from '../processor/pipeline.js';
-import type { KafkaEvent } from '../consumer/kafka.js';
+import type { KafkaEvent } from '../consumer/types.js';
 
 // Mock telegram sendMessage — third-party API
 vi.mock('./telegram.js', () => ({
