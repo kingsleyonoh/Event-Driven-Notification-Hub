@@ -1,6 +1,7 @@
-import { eq, and, or, isNull, gt, sql as sqlOp } from 'drizzle-orm';
-import { notifications, digestQueue, templates, tenantSuppressions } from '../db/schema.js';
+import { eq, and } from 'drizzle-orm';
+import { notifications, digestQueue, templates } from '../db/schema.js';
 import { resolveDeliveryAddress, checkOptOut, isWithinQuietHours } from './preferences.js';
+import { isSuppressed } from './suppression.js';
 import { isDuplicate } from './deduplicator.js';
 import { renderSubjectAndBody, renderTemplate } from '../templates/renderer.js';
 import { computeScheduledFor } from '../lib/scheduling.js';
@@ -10,7 +11,7 @@ import { AttachmentFetchError } from '../lib/errors.js';
 import type { EmailAttachment } from '../channels/email.js';
 import { createLogger } from '../lib/logger.js';
 import type { Database } from '../db/client.js';
-import type { KafkaEvent } from '../consumer/kafka.js';
+import type { KafkaEvent } from '../consumer/types.js';
 
 const logger = createLogger('pipeline');
 
@@ -151,7 +152,7 @@ export async function processNotification(
   const [ruleTmpl] = await db
     .select()
     .from(templates)
-    .where(eq(templates.id, rule.templateId))
+    .where(and(eq(templates.id, rule.templateId), eq(templates.tenantId, tenantId)))
     .limit(1);
 
   if (!ruleTmpl) {
@@ -275,13 +276,17 @@ export async function processNotification(
     }
   }
 
-  // 7c. Render custom email headers (email channel only) — soft-fail per header
+  // 7c. Render custom email headers (email channel only) — soft-fail per header,
+  // stripping CR/LF to prevent email header injection.
   let renderedHeaders: Record<string, string> | undefined;
   if (rule.channel === 'email' && tmpl.headers && Object.keys(tmpl.headers).length > 0) {
     const out: Record<string, string> = {};
     for (const [name, valueTemplate] of Object.entries(tmpl.headers)) {
       try {
-        out[name] = renderTemplate(valueTemplate, payload);
+        const rendered = renderTemplate(valueTemplate, payload).replace(/[\r\n]+/g, ' ').trim();
+        if (rendered.length > 0) {
+          out[name] = rendered;
+        }
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : 'header render failed';
         logger.warn(
@@ -296,9 +301,13 @@ export async function processNotification(
   }
 
   // 8. Dispatch — assemble three-layer reply_to inputs (email channel only)
-  const eventReplyTo =
+  const rawEventReplyTo =
     rule.channel === 'email' && typeof payload?._reply_to === 'string'
-      ? (payload._reply_to as string)
+      ? (payload._reply_to as string).trim()
+      : null;
+  const eventReplyTo =
+    rawEventReplyTo && !/[\r\n]/.test(rawEventReplyTo) && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEventReplyTo)
+      ? rawEventReplyTo
       : null;
   const dispatchCfg: DispatchConfig = {
     ...config.dispatch,
@@ -341,30 +350,6 @@ export async function processNotification(
       .set({ status: 'failed', errorMessage: result.error ?? 'dispatch failed' })
       .where(eq(notifications.id, notif.id));
   }
-}
-
-/**
- * Per-tenant suppression check. Returns true if the recipient is suppressed
- * (and the suppression hasn't expired). Recipient comparison is case-insensitive.
- */
-async function isSuppressed(
-  db: Database,
-  tenantId: string,
-  recipient: string,
-): Promise<boolean> {
-  const now = new Date();
-  const [hit] = await db
-    .select({ id: tenantSuppressions.id })
-    .from(tenantSuppressions)
-    .where(
-      and(
-        eq(tenantSuppressions.tenantId, tenantId),
-        sqlOp`lower(${tenantSuppressions.recipient}) = lower(${recipient})`,
-        or(isNull(tenantSuppressions.expiresAt), gt(tenantSuppressions.expiresAt, now)),
-      ),
-    )
-    .limit(1);
-  return Boolean(hit);
 }
 
 /**

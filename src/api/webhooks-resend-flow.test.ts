@@ -27,7 +27,7 @@ import { createTestTenant, createTestNotification, cleanupTestData } from '../te
 const WEBHOOK_SECRET = 'whsec_' + Buffer.from('test-secret-bytes-must-be-long-enough').toString('base64');
 // 64-hex char delivery callback secret (matches `generateDeliveryCallbackSecret`).
 const TENANT_CALLBACK_SECRET = 'a'.repeat(64);
-const CALLBACK_URL = 'http://test-callback.local/hook';
+const CALLBACK_URL = 'https://93.184.215.14/hook';
 
 const createdTenantIds: string[] = [];
 
@@ -75,12 +75,12 @@ function signSvix(rawBody: string, svixId: string, timestamp: string, secret: st
  * without resorting to a fixed `setTimeout` (which would be racy).
  */
 async function waitFor(
-  predicate: () => boolean,
+  predicate: () => boolean | Promise<boolean>,
   { timeoutMs = 2000, intervalMs = 20 }: { timeoutMs?: number; intervalMs?: number } = {},
 ): Promise<void> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
-    if (predicate()) return;
+    if (await predicate()) return;
     await new Promise((resolve) => setTimeout(resolve, intervalMs));
   }
   throw new Error(`waitFor: predicate did not become true within ${timeoutMs}ms`);

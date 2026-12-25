@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { eq } from 'drizzle-orm';
+import { eq, and, inArray } from 'drizzle-orm';
 import { db, sql } from '../test/setup.js';
 import { tenants, templates, notificationRules } from '../db/schema.js';
 import { seed } from './seed.js';
@@ -47,7 +47,12 @@ describe('seed script', () => {
     const digestTemplates = await db
       .select()
       .from(templates)
-      .where(eq(templates.name, '__digest'));
+      .where(
+        and(
+          eq(templates.name, '__digest'),
+          inArray(templates.tenantId, ['default', 'demo']),
+        ),
+      );
 
     expect(digestTemplates.length).toBeGreaterThanOrEqual(2);
     for (const t of digestTemplates) {

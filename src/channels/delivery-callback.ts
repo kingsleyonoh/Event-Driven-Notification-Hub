@@ -7,6 +7,7 @@ import {
   signOutboundPayload,
   buildSignedOutboundRequest,
 } from '../lib/outbound-signing.js';
+import { validateOutboundUrl, type LookupFn } from '../lib/ssrf.js';
 import type { Database } from '../db/client.js';
 
 const logger = createLogger('delivery-callback');
@@ -106,6 +107,7 @@ export async function dispatchDeliveryCallback(
   db: Database,
   tenantId: string,
   event: DeliveryCallbackEvent,
+  options: { lookupFn?: LookupFn } = {},
 ): Promise<void> {
   const [tenant] = await db
     .select({
@@ -130,20 +132,45 @@ export async function dispatchDeliveryCallback(
     return;
   }
 
+  // SSRF guard: reject private/internal/non-HTTPS callback URLs before connecting.
+  try {
+    await validateOutboundUrl(callbackUrl, options.lookupFn);
+  } catch (err) {
+    logger.warn(
+      {
+        tenantId,
+        resendEmailId: event.resend_email_id,
+        eventType: event.event_type,
+        err: err instanceof Error ? err.message : String(err),
+      },
+      'delivery callback blocked by SSRF guard',
+    );
+    await updateCallbackStatus(
+      db,
+      tenantId,
+      event.resend_email_id,
+      event.event_type,
+      null,
+    );
+    return;
+  }
+
   const { body, signatureHeader } = buildSignedRequest(event, secret);
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
   let statusCode: number | null = null;
+  let res: Response | undefined;
   try {
-    const res = await fetch(callbackUrl, {
+    res = await fetch(callbackUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'X-Hub-Signature': signatureHeader,
       },
       body,
+      redirect: 'error',
       signal: controller.signal,
     });
     statusCode = res.status;
@@ -170,6 +197,7 @@ export async function dispatchDeliveryCallback(
     );
     // statusCode stays null — network error has no HTTP status.
   } finally {
+    await res?.body?.cancel?.().catch(() => {});
     clearTimeout(timer);
   }
 

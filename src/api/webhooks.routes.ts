@@ -61,6 +61,12 @@ export const webhookRoutes: FastifyPluginAsync<WebhookRoutesOptions> = async (ap
     (_req, body, done) => {
       try {
         const parsed = body.length > 0 ? JSON.parse(body as string) : {};
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          const err = new Error('Webhook payload must be a JSON object') as Error & { statusCode?: number };
+          err.statusCode = 400;
+          done(err, undefined);
+          return;
+        }
         // Stash raw body on the parsed object so the handler can access it.
         // Fastify gives us the parsed body in `request.body`; the raw bytes
         // are not retained by default. We attach via a non-enumerable field

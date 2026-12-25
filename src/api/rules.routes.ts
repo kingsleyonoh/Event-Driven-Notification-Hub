@@ -1,12 +1,28 @@
 import fp from 'fastify-plugin';
 import { eq, and } from 'drizzle-orm';
-import { notificationRules } from '../db/schema.js';
+import { notificationRules, templates } from '../db/schema.js';
 import { createRuleSchema, updateRuleSchema } from './schemas.js';
 import { ValidationError, NotFoundError, ConflictError } from '../lib/errors.js';
 import type { Database } from '../db/client.js';
 
 interface RulesRoutesOptions {
   db: Database;
+}
+
+async function assertTemplateOwnedByTenant(
+  db: Database,
+  templateId: string,
+  tenantId: string,
+): Promise<void> {
+  const [tmpl] = await db
+    .select({ id: templates.id })
+    .from(templates)
+    .where(and(eq(templates.id, templateId), eq(templates.tenantId, tenantId)))
+    .limit(1);
+
+  if (!tmpl) {
+    throw new NotFoundError(`Template ${templateId} not found`);
+  }
 }
 
 export const rulesRoutes = fp<RulesRoutesOptions>(async (app, opts) => {
@@ -23,6 +39,8 @@ export const rulesRoutes = fp<RulesRoutesOptions>(async (app, opts) => {
       event_type, channel, template_id, recipient_type, recipient_value, urgency, enabled,
       from_domain_override,
     } = parsed.data;
+
+    await assertTemplateOwnedByTenant(db, template_id, request.tenantId);
 
     try {
       const [rule] = await db
@@ -90,9 +108,12 @@ export const rulesRoutes = fp<RulesRoutesOptions>(async (app, opts) => {
 
     const updates: Record<string, unknown> = {};
     const data = parsed.data;
+    if (data.template_id !== undefined) {
+      await assertTemplateOwnedByTenant(db, data.template_id, request.tenantId);
+      updates.templateId = data.template_id;
+    }
     if (data.event_type !== undefined) updates.eventType = data.event_type;
     if (data.channel !== undefined) updates.channel = data.channel;
-    if (data.template_id !== undefined) updates.templateId = data.template_id;
     if (data.recipient_type !== undefined) updates.recipientType = data.recipient_type;
     if (data.recipient_value !== undefined) updates.recipientValue = data.recipient_value;
     if (data.urgency !== undefined) updates.urgency = data.urgency;

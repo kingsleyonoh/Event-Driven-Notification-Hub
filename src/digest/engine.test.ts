@@ -5,12 +5,17 @@ import {
   createTestTenant, createTestTemplate, createTestRule,
   createTestPreferences, createTestNotification, cleanupTestData,
 } from '../test/factories.js';
-import { digestQueue, notifications } from '../db/schema.js';
+import { digestQueue, notifications, tenantSuppressions } from '../db/schema.js';
 import { processDigestQueue } from './engine.js';
 
-// Mock email — third-party API (Resend)
+// Mock email — third-party API (Resend), preserving sandbox return flag
 vi.mock('../channels/email.js', () => ({
-  sendEmail: vi.fn().mockResolvedValue({ success: true }),
+  sendEmail: vi.fn().mockImplementation(async (_to, _sub, _body, cfg) => {
+    if (cfg?.sandbox === true) {
+      return { success: true, sandbox: true };
+    }
+    return { success: true };
+  }),
 }));
 
 let tenant: Awaited<ReturnType<typeof createTestTenant>>;
@@ -340,5 +345,100 @@ describe('processDigestQueue — locale variants and per-channel (Phase 7 7b)', 
     // email digest sent, telegram skipped (no config)
     expect(sent).toBe(1);
     expect(sendEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it('enforces tenant sandbox: true on digest delivery and marks notifications sent_sandbox', async () => {
+    const { sendEmail } = await import('../channels/email.js');
+    const sbTenant = await createTestTenant(db, {
+      config: {
+        channels: {
+          email: { from: 'sandbox-digest@test.com', sandbox: true },
+        },
+      },
+    });
+
+    try {
+      await createTestTemplate(db, sbTenant.id, {
+        name: '__digest',
+        channel: 'email',
+        locale: 'en',
+        subject: 'SB Digest ({{count}})',
+        body: 'Items: {{count}}',
+      });
+      const rTmpl = await createTestTemplate(db, sbTenant.id, {
+        name: 'sb-item',
+        channel: 'email',
+        subject: 'S',
+        body: 'B',
+      });
+      const r = await createTestRule(db, sbTenant.id, rTmpl.id);
+      await createTestPreferences(db, sbTenant.id, 'sb-digest-user', {
+        email: 'sb-digest@test.com',
+      });
+      const notif = await createTestNotification(db, {
+        tenantId: sbTenant.id,
+        ruleId: r.id,
+        eventType: 'sb.event',
+        eventId: `sb-dig-${Date.now()}`,
+        recipient: 'sb-digest-user',
+        channel: 'email',
+        status: 'queued_digest',
+        payload: { title: 'SB' },
+      });
+      await db.insert(digestQueue).values({
+        tenantId: sbTenant.id,
+        userId: 'sb-digest-user',
+        notificationId: notif.id,
+        scheduledFor: new Date(Date.now() - 60_000),
+      });
+
+      const sent = await processDigestQueue(db, emailConfig);
+      expect(sent).toBe(1);
+      expect(sendEmail).toHaveBeenCalledWith(
+        'sb-digest@test.com',
+        'SB Digest (1)',
+        'Items: 1',
+        expect.objectContaining({ sandbox: true, from: 'sandbox-digest@test.com' }),
+      );
+
+      const [updated] = await db
+        .select()
+        .from(notifications)
+        .where(eq(notifications.id, notif.id));
+      expect(updated.status).toBe('sent_sandbox');
+    } finally {
+      await cleanupTestData(db, sbTenant.id);
+    }
+  });
+
+  it('skips suppressed recipients in digest queue and marks notifications skipped/suppressed', async () => {
+    const { sendEmail } = await import('../channels/email.js');
+    const notif = await seedItem('suppressed-digest-user', 'email', {
+      user_id: 'suppressed-digest-user',
+      title: 'Blocked',
+    });
+
+    await db.insert(tenantSuppressions).values({
+      tenantId: multiTenant.id,
+      recipient: 'suppressed-digest-user@test.com',
+      reason: 'complaint',
+    });
+
+    try {
+      const sent = await processDigestQueue(db, emailConfig);
+      expect(sent).toBe(0);
+      expect(sendEmail).not.toHaveBeenCalled();
+
+      const [updated] = await db
+        .select()
+        .from(notifications)
+        .where(eq(notifications.id, notif.id));
+      expect(updated.status).toBe('skipped');
+      expect(updated.skipReason).toBe('suppressed');
+    } finally {
+      await db
+        .delete(tenantSuppressions)
+        .where(eq(tenantSuppressions.tenantId, multiTenant.id));
+    }
   });
 });

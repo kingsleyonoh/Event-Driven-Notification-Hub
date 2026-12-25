@@ -1,19 +1,42 @@
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { db, sql } from '../test/setup.js';
-import { createTestTenant, cleanupTestData } from '../test/factories.js';
-import { heartbeats } from '../db/schema.js';
+import {
+  createTestTenant,
+  createTestTemplate,
+  createTestRule,
+  cleanupTestData,
+} from '../test/factories.js';
+import { heartbeats, notifications } from '../db/schema.js';
 import { checkStaleHeartbeats } from './checker.js';
 
-// Mock the Kafka producer — external dependency (broker may not be running in tests)
-vi.mock('../consumer/producer.js', () => ({
-  publishEvent: vi.fn().mockResolvedValue(undefined),
+// Mock email channel — external dependency
+vi.mock('../channels/email.js', () => ({
+  sendEmail: vi.fn().mockResolvedValue({ success: true }),
 }));
 
 let tenant: Awaited<ReturnType<typeof createTestTenant>>;
 
 beforeAll(async () => {
-  tenant = await createTestTenant(db);
+  tenant = await createTestTenant(db, {
+    config: {
+      channels: {
+        email: { apiKey: 're_test', from: 'alerts@test.com' },
+      },
+    },
+  });
+  const tmpl = await createTestTemplate(db, tenant.id, {
+    name: 'heartbeat-stale',
+    channel: 'email',
+    subject: 'Stale heartbeat: {{source_name}}',
+    body: 'Source {{source_name}} missed its {{interval_minutes}}m check-in',
+  });
+  await createTestRule(db, tenant.id, tmpl.id, {
+    eventType: 'heartbeat.stale',
+    channel: 'email',
+    recipientType: 'static',
+    recipientValue: 'ops@test.com',
+  });
 });
 
 afterAll(async () => {
@@ -24,6 +47,7 @@ afterAll(async () => {
 
 beforeEach(async () => {
   await db.delete(heartbeats).where(eq(heartbeats.tenantId, tenant.id));
+  await db.delete(notifications).where(eq(notifications.tenantId, tenant.id));
   vi.clearAllMocks();
 });
 
@@ -42,28 +66,22 @@ async function insertHeartbeat(overrides: Partial<typeof heartbeats.$inferInsert
 }
 
 describe('checkStaleHeartbeats', () => {
-  it('detects stale heartbeat and publishes event', async () => {
-    const { publishEvent } = await import('../consumer/producer.js');
+  it('detects stale heartbeat and dispatches alert directly', async () => {
+    const { sendEmail } = await import('../channels/email.js');
     const hb = await insertHeartbeat();
 
-    const count = await checkStaleHeartbeats(db, ['localhost:19092']);
+    const count = await checkStaleHeartbeats(db);
 
     expect(count).toBe(1);
-    expect(publishEvent).toHaveBeenCalledTimes(1);
-    expect(publishEvent).toHaveBeenCalledWith(
-      ['localhost:19092'],
-      'events.notifications',
-      expect.stringContaining('hb-stale'),
-      expect.objectContaining({
-        tenant_id: tenant.id,
-        event_type: 'heartbeat.stale',
-        payload: expect.objectContaining({
-          source_name: hb.sourceName,
-        }),
-      }),
+    expect(sendEmail).toHaveBeenCalledTimes(1);
+    expect(sendEmail).toHaveBeenCalledWith(
+      'ops@test.com',
+      `Stale heartbeat: ${hb.sourceName}`,
+      expect.stringContaining(hb.sourceName),
+      expect.objectContaining({ from: 'alerts@test.com' }),
+      expect.objectContaining({ tenantId: tenant.id }),
     );
 
-    // alertedAt should now be set
     const [updated] = await db
       .select()
       .from(heartbeats)
@@ -72,42 +90,41 @@ describe('checkStaleHeartbeats', () => {
   });
 
   it('skips heartbeat that is not yet stale', async () => {
-    const { publishEvent } = await import('../consumer/producer.js');
+    const { sendEmail } = await import('../channels/email.js');
     await insertHeartbeat({
-      lastSeenAt: new Date(), // just now — not stale
+      lastSeenAt: new Date(),
     });
 
-    const count = await checkStaleHeartbeats(db, ['localhost:19092']);
+    const count = await checkStaleHeartbeats(db);
 
     expect(count).toBe(0);
-    expect(publishEvent).not.toHaveBeenCalled();
+    expect(sendEmail).not.toHaveBeenCalled();
   });
 
   it('skips heartbeat already alerted (no re-alert until new pulse)', async () => {
-    const { publishEvent } = await import('../consumer/producer.js');
+    const { sendEmail } = await import('../channels/email.js');
     const twoHoursAgo = new Date(Date.now() - 120 * 60_000);
     await insertHeartbeat({
       lastSeenAt: twoHoursAgo,
-      alertedAt: new Date(twoHoursAgo.getTime() + 60_000), // alerted AFTER last_seen_at
+      alertedAt: new Date(twoHoursAgo.getTime() + 60_000),
     });
 
-    const count = await checkStaleHeartbeats(db, ['localhost:19092']);
+    const count = await checkStaleHeartbeats(db);
 
     expect(count).toBe(0);
-    expect(publishEvent).not.toHaveBeenCalled();
+    expect(sendEmail).not.toHaveBeenCalled();
   });
 
   it('re-alerts after new pulse clears alertedAt', async () => {
-    const { publishEvent } = await import('../consumer/producer.js');
-    // Simulate: was alerted, then pulsed (alertedAt cleared), then went stale again
+    const { sendEmail } = await import('../channels/email.js');
     await insertHeartbeat({
-      lastSeenAt: new Date(Date.now() - 120 * 60_000), // stale
-      alertedAt: null, // cleared by a recent pulse
+      lastSeenAt: new Date(Date.now() - 120 * 60_000),
+      alertedAt: null,
     });
 
-    const count = await checkStaleHeartbeats(db, ['localhost:19092']);
+    const count = await checkStaleHeartbeats(db);
 
     expect(count).toBe(1);
-    expect(publishEvent).toHaveBeenCalledTimes(1);
+    expect(sendEmail).toHaveBeenCalledTimes(1);
   });
 });

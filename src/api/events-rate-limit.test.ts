@@ -32,7 +32,6 @@ async function buildTestApp() {
   await app.register(authPlugin, { db });
   await app.register(eventsRoutes, {
     db,
-    useKafka: false,
     pipelineConfig: {
       dedupWindowMinutes: 60,
       digestSchedule: 'daily' as const,

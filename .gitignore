@@ -33,15 +33,15 @@ logs/
 *.tsbuildinfo
 
 # AI Workflow System (proprietary — do not publish)
-.agent/workflows/
-.agent/guides/
-.agent/agents/
-.agent/.last-sync
+.agent/
+.pi/
 
 # Internal project planning
 docs/progress.md
+docs/build-journal/
 docs/build-journal.md
 docs/architect_journal.md
+docs/yolo-inbox.md
 docs/*PRD*.md
 docs/*prd*.md
 

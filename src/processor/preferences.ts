@@ -25,12 +25,19 @@ export function isWithinQuietHours(
   if (!quietHours?.start || !quietHours?.end) return false;
 
   const tz = quietHours.timezone ?? 'UTC';
-  const formatter = new Intl.DateTimeFormat('en-GB', {
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-    timeZone: tz,
-  });
+  let formatter: Intl.DateTimeFormat;
+  try {
+    formatter = new Intl.DateTimeFormat('en-GB', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+      timeZone: tz,
+    });
+  } catch {
+    // Invalid IANA timezone string — fail open (treat as not in quiet hours)
+    // instead of crashing the entire quiet-hours release loop.
+    return false;
+  }
 
   const localTime = formatter.format(now); // "HH:MM"
   const [h, m] = localTime.split(':').map(Number);

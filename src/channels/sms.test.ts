@@ -1,51 +1,48 @@
 import { describe, it, expect, vi } from 'vitest';
 import { sendSms } from './sms.js';
 
-// Spy on the logger to verify logging behavior
 vi.mock('../lib/logger.js', () => {
-  const infoFn = vi.fn();
+  const warnFn = vi.fn();
   return {
     createLogger: vi.fn().mockReturnValue({
-      info: infoFn,
-      warn: vi.fn(),
+      info: vi.fn(),
+      warn: warnFn,
       error: vi.fn(),
       debug: vi.fn(),
     }),
-    __mockInfo: infoFn,
+    __mockWarn: warnFn,
   };
 });
 
-async function getMockInfo() {
+async function getMockWarn() {
   const mod = await import('../lib/logger.js');
-  return (mod as unknown as { __mockInfo: ReturnType<typeof vi.fn> }).__mockInfo;
+  return (mod as unknown as { __mockWarn: ReturnType<typeof vi.fn> }).__mockWarn;
 }
 
-describe('sendSms (stub)', () => {
-  it('returns success for any SMS', async () => {
+describe('sendSms', () => {
+  it('fails closed when SMS channel is not configured', async () => {
     const result = await sendSms('+15551234567', 'Your order shipped!', {
       tenantId: 'test-tenant',
       notificationId: 'notif-1',
     });
 
-    expect(result.success).toBe(true);
-    expect(result.error).toBeUndefined();
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('not configured');
   });
 
-  it('logs the SMS message at info level', async () => {
-    const mockInfo = await getMockInfo();
-    mockInfo.mockClear();
+  it('does not log recipient phone number or SMS body PII', async () => {
+    const mockWarn = await getMockWarn();
+    mockWarn.mockClear();
 
-    await sendSms('+15559876543', 'Shift starts at 8am', {
+    await sendSms('+15559876543', 'Sensitive OTP 123456', {
       tenantId: 'tenant-abc',
       notificationId: 'notif-2',
     });
 
-    expect(mockInfo).toHaveBeenCalledWith(
-      expect.objectContaining({
-        to: '+15559876543',
-        notificationId: 'notif-2',
-      }),
-      expect.stringContaining('SMS'),
-    );
+    expect(mockWarn).toHaveBeenCalledTimes(1);
+    const loggedMeta = mockWarn.mock.calls[0][0] as Record<string, unknown>;
+    expect(loggedMeta).not.toHaveProperty('to');
+    expect(loggedMeta).not.toHaveProperty('body');
+    expect(loggedMeta.notificationId).toBe('notif-2');
   });
 });

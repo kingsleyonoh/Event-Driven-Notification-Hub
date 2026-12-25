@@ -1,5 +1,5 @@
 import fp from 'fastify-plugin';
-import { eq, and, lt, isNull, desc } from 'drizzle-orm';
+import { eq, and, gt, lt, isNull, desc } from 'drizzle-orm';
 import { notifications } from '../db/schema.js';
 import { paginationSchema } from './schemas.js';
 import { ValidationError } from '../lib/errors.js';
@@ -26,12 +26,12 @@ export const notificationsRoutes = fp<NotificationsRoutesOptions>(async (app, op
     if (status) conditions.push(eq(notifications.status, status));
     if (channel) conditions.push(eq(notifications.channel, channel));
     if (userId) conditions.push(eq(notifications.recipient, userId));
-    if (created_after) conditions.push(
-      // createdAt > created_after — use gt equivalent via lt reversed
-      // Drizzle doesn't export gt directly for timestamps, use sql or workaround
-      // Actually drizzle-orm does export gt
-      eq(notifications.tenantId, request.tenantId), // placeholder — will use proper gt
-    );
+    if (created_after) {
+      conditions.push(gt(notifications.createdAt, new Date(created_after)));
+    }
+    if (created_before) {
+      conditions.push(lt(notifications.createdAt, new Date(created_before)));
+    }
     if (cursor) {
       conditions.push(lt(notifications.createdAt, new Date(cursor)));
     }

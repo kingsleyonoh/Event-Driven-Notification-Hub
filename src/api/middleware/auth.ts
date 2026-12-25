@@ -21,10 +21,33 @@ declare module 'fastify' {
 }
 
 const PUBLIC_ROUTES = ['/api/health'];
-const PUBLIC_PREFIXES = ['/ws/', '/api/admin', '/api/webhooks/'];
+const PUBLIC_PREFIXES = ['/api/admin', '/api/webhooks/'];
 
 interface AuthPluginOptions {
   db: Database;
+}
+
+function extractApiKey(request: FastifyRequest, pathname: string): string | undefined {
+  const headerKey = request.headers['x-api-key'];
+  if (typeof headerKey === 'string' && headerKey.length > 0) {
+    return headerKey;
+  }
+
+  // Browser WebSocket API cannot set custom headers on upgrade requests,
+  // so allow ?apiKey= / ?api_key= on /ws/ paths only.
+  if (pathname.startsWith('/ws/')) {
+    try {
+      const parsed = new URL(request.url, 'http://localhost');
+      const queryKey = parsed.searchParams.get('apiKey') ?? parsed.searchParams.get('api_key');
+      if (queryKey && queryKey.length > 0) {
+        return queryKey;
+      }
+    } catch {
+      return undefined;
+    }
+  }
+
+  return undefined;
 }
 
 export const authPlugin = fp<AuthPluginOptions>(async (app, opts) => {
@@ -34,15 +57,17 @@ export const authPlugin = fp<AuthPluginOptions>(async (app, opts) => {
   app.decorateRequest('tenant', null as unknown as TenantRecord);
 
   app.addHook('onRequest', async (request: FastifyRequest) => {
-    if (PUBLIC_ROUTES.includes(request.url)) {
+    const pathname = request.url.split('?')[0];
+
+    if (PUBLIC_ROUTES.includes(pathname)) {
       return;
     }
 
-    if (PUBLIC_PREFIXES.some((prefix) => request.url.startsWith(prefix))) {
+    if (PUBLIC_PREFIXES.some((prefix) => pathname.startsWith(prefix))) {
       return;
     }
 
-    const apiKey = request.headers['x-api-key'] as string | undefined;
+    const apiKey = extractApiKey(request, pathname);
 
     if (!apiKey) {
       throw new UnauthorizedError('Missing API key');

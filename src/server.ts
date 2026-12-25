@@ -25,12 +25,8 @@ import { processDigestQueue } from './digest/engine.js';
 import { releaseHeldNotifications } from './processor/quiet-hours-release.js';
 import { checkStaleHeartbeats } from './heartbeat/checker.js';
 import { cleanupOldNotifications } from './processor/notification-cleanup.js';
-import { disconnectProducer } from './consumer/producer.js';
-import { checkConsumerLag } from './consumer/lag-monitor.js';
 import { checkEmailFailureRate } from './channels/email-monitor.js';
 import { createTelegramBotWorker } from './channels/telegram-bot.js';
-import { createConsumer } from './consumer/kafka.js';
-import { processNotification } from './processor/pipeline.js';
 
 export async function buildApp(overrides?: { config?: Config; db?: Database }) {
   const config = overrides?.config ?? loadConfig();
@@ -50,30 +46,30 @@ export async function buildApp(overrides?: { config?: Config; db?: Database }) {
     contentSecurityPolicy: false, // API-only, no HTML to protect
   });
 
-  // Middleware — registration order matters
+  // Middleware — registration order matters:
+  // Register wsPlugin before authPlugin so @fastify/websocket's onRequest hook
+  // marks request.ws=true before authPlugin runs, allowing its onResponse hook
+  // to destroy sockets cleanly when auth rejects an unauthenticated WS upgrade.
   await app.register(errorHandlerPlugin);
   await app.register(rateLimiterPlugin);
+  await app.register(wsPlugin, { db });
   await app.register(adminAuthPlugin, { adminApiKey: config.ADMIN_API_KEY });
   await app.register(authPlugin, { db });
 
   // Routes
   await app.register(healthRoutes, {
     db,
-    kafkaBrokers: config.KAFKA_BROKERS,
     resendApiKey: config.RESEND_API_KEY ?? '',
-    useKafka: config.USE_KAFKA,
   });
   await app.register(rulesRoutes, { db });
   await app.register(templatesRoutes, { db });
+
   const emailConfig = config.RESEND_API_KEY && config.RESEND_FROM
     ? { apiKey: config.RESEND_API_KEY, from: config.RESEND_FROM }
     : undefined;
 
   await app.register(eventsRoutes, {
     db,
-    kafkaBrokers: config.KAFKA_BROKERS,
-    kafkaTopics: config.KAFKA_TOPICS,
-    useKafka: config.USE_KAFKA,
     pipelineConfig: {
       dedupWindowMinutes: config.DEDUP_WINDOW_MINUTES,
       digestSchedule: config.DIGEST_SCHEDULE,
@@ -86,9 +82,6 @@ export async function buildApp(overrides?: { config?: Config; db?: Database }) {
   await app.register(webhookRoutes, { db, webhookSecret: config.RESEND_WEBHOOK_SECRET });
   await app.register(suppressionsRoutes, { db });
   await app.register(heartbeatRoutes, { db });
-
-  // WebSocket
-  await app.register(wsPlugin, { db });
 
   return { app, config, db, sql };
 }
@@ -121,21 +114,20 @@ async function start() {
       fn: () => releaseHeldNotifications(db, dispatchConfig).then(() => {}),
       intervalMs: config.QUIET_HOURS_CHECK_INTERVAL_MS,
     },
-    ...(config.USE_KAFKA ? [{
+    {
       name: 'heartbeat-checker',
-      fn: () => checkStaleHeartbeats(db, config.KAFKA_BROKERS).then(() => {}),
+      fn: () => checkStaleHeartbeats(db, {
+        dedupWindowMinutes: config.DEDUP_WINDOW_MINUTES,
+        digestSchedule: config.DIGEST_SCHEDULE,
+        dispatch: dispatchConfig,
+      }).then(() => {}),
       intervalMs: 900_000, // 15 minutes
-    }] : []),
+    },
     {
       name: 'notification-cleanup',
       fn: () => cleanupOldNotifications(db, config.NOTIFICATION_RETENTION_DAYS).then(() => {}),
       intervalMs: 86400_000, // daily
     },
-    ...(config.USE_KAFKA ? [{
-      name: 'consumer-lag-check',
-      fn: () => checkConsumerLag(config.KAFKA_BROKERS, config.KAFKA_GROUP_ID).then(() => {}),
-      intervalMs: 60_000, // every 60s
-    }] : []),
     {
       name: 'email-failure-rate-check',
       fn: async () => { checkEmailFailureRate(); },
@@ -152,9 +144,7 @@ async function start() {
   const shutdown = async (signal: string) => {
     app.log.info({ signal }, 'shutting down');
     scheduler.stop();
-    if (consumer) await consumer.disconnect();
     await app.close();
-    await disconnectProducer();
     if (sql) await sql.end();
     process.exit(0);
   };
@@ -162,35 +152,7 @@ async function start() {
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));
 
-  // Kafka consumer — only start if USE_KAFKA=true
-  let consumer: { disconnect: () => Promise<void> } | undefined;
-  if (config.USE_KAFKA && config.KAFKA_BROKERS.length > 0) {
-    try {
-      consumer = await createConsumer(
-        { brokers: config.KAFKA_BROKERS, groupId: config.KAFKA_GROUP_ID, topics: config.KAFKA_TOPICS },
-        db,
-        async (event, rules, recipients, tenant) => {
-          const pipelineConfig = {
-            dedupWindowMinutes: config.DEDUP_WINDOW_MINUTES,
-            digestSchedule: config.DIGEST_SCHEDULE,
-            dispatch: { ...dispatchConfig, tenantConfig: tenant.config as Record<string, unknown> | null },
-            tenantConfig: tenant.config as Record<string, unknown> | null,
-          };
-          for (const rule of rules) {
-            const recipient = recipients.get(rule.id);
-            if (recipient) {
-              await processNotification(db, event, rule, recipient, pipelineConfig);
-            }
-          }
-        },
-      );
-      app.log.info('Kafka consumer started');
-    } catch (err) {
-      app.log.error({ err }, 'Failed to start Kafka consumer — events will not be processed');
-    }
-  } else {
-    app.log.info('Direct processing mode — events processed inline without Kafka');
-  }
+  app.log.info('Direct processing mode — events processed inline');
 
   try {
     await app.listen({ port: config.PORT, host: config.HOST });
