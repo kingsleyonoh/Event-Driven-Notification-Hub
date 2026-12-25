@@ -111,9 +111,14 @@ export async function sendEmail(
     }
 
     // Merge correlation headers (X-Hub-*) with template-supplied custom headers.
-    // Template headers come first; we never let a template-supplied value
-    // overwrite the correlation headers — the X-Hub-* keys are reserved.
-    const mergedHeaders: Record<string, string> = { ...(config.headers ?? {}) };
+    // Strip any case-insensitive X-Hub-* keys from caller headers so tenants
+    // cannot spoof correlation metadata via lowercase keys (e.g. x-hub-tenant-id).
+    const mergedHeaders: Record<string, string> = {};
+    for (const [k, v] of Object.entries(config.headers ?? {})) {
+      if (!k.toLowerCase().startsWith('x-hub-')) {
+        mergedHeaders[k] = v;
+      }
+    }
     if (metadata) {
       mergedHeaders['X-Hub-Notification-ID'] = metadata.notificationId;
       mergedHeaders['X-Hub-Tenant-ID'] = metadata.tenantId;

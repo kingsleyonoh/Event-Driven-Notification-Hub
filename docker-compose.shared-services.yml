@@ -5,12 +5,11 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: klevar-shared-pg-2026
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
     volumes:
       - pg_data:/var/lib/postgresql/data
     networks:
       - shared-internal
-      - traefik-public
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres"]
       interval: 10s
@@ -30,7 +29,6 @@ services:
       - redis_data:/data
     networks:
       - shared-internal
-      - traefik-public
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s

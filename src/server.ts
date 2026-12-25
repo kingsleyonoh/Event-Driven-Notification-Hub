@@ -39,6 +39,7 @@ export async function buildApp(overrides?: { config?: Config; db?: Database }) {
     : createDb(config.DATABASE_URL);
 
   const app = Fastify({
+    trustProxy: true,
     logger: {
       level: config.LOG_LEVEL,
     },
