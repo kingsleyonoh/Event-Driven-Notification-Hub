@@ -297,23 +297,31 @@ async function renderChildren(
   digestChannel: string,
 ): Promise<{ subject: string | null; body: string; event_type: string; channel: string; created_at: string }[]> {
   const out: { subject: string | null; body: string; event_type: string; channel: string; created_at: string }[] = [];
+  const ruleTmplCache = new Map<string, { subject: string | null; body: string } | null>();
+
   for (const item of items) {
     if (!item.ruleId || !item.payload) {
       out.push({ subject: null, body: '(no content)', event_type: item.eventType, channel: digestChannel, created_at: new Date().toISOString() });
       continue;
     }
 
-    const [ruleTmpl] = await db
-      .select({ subject: templates.subject, body: templates.body })
-      .from(notificationRules)
-      .innerJoin(templates, eq(notificationRules.templateId, templates.id))
-      .where(
-        and(
-          eq(notificationRules.id, item.ruleId),
-          eq(notificationRules.tenantId, item.tenantId),
-          eq(templates.tenantId, item.tenantId),
-        ),
-      );
+    const cacheKey = `${item.tenantId}:${item.ruleId}`;
+    let ruleTmpl = ruleTmplCache.get(cacheKey);
+    if (ruleTmpl === undefined) {
+      const [row] = await db
+        .select({ subject: templates.subject, body: templates.body })
+        .from(notificationRules)
+        .innerJoin(templates, eq(notificationRules.templateId, templates.id))
+        .where(
+          and(
+            eq(notificationRules.id, item.ruleId),
+            eq(notificationRules.tenantId, item.tenantId),
+            eq(templates.tenantId, item.tenantId),
+          ),
+        );
+      ruleTmpl = row ?? null;
+      ruleTmplCache.set(cacheKey, ruleTmpl);
+    }
 
     if (!ruleTmpl) {
       out.push({ subject: null, body: '(template missing)', event_type: item.eventType, channel: digestChannel, created_at: new Date().toISOString() });
