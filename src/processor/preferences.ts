@@ -18,13 +18,17 @@ export function checkOptOut(
   return false;
 }
 
-export function isWithinQuietHours(
-  quietHours: { start?: string; end?: string; timezone?: string } | null,
-  now: Date = new Date(),
-): boolean {
-  if (!quietHours?.start || !quietHours?.end) return false;
+const MAX_TIMEZONE_FORMATTERS = 128;
+const timeFormatterCache = new Map<string, Intl.DateTimeFormat>();
 
-  const tz = quietHours.timezone ?? 'UTC';
+function getTimeFormatter(tz: string): Intl.DateTimeFormat | null {
+  const cached = timeFormatterCache.get(tz);
+  if (cached) {
+    timeFormatterCache.delete(tz);
+    timeFormatterCache.set(tz, cached);
+    return cached;
+  }
+
   let formatter: Intl.DateTimeFormat;
   try {
     formatter = new Intl.DateTimeFormat('en-GB', {
@@ -34,6 +38,28 @@ export function isWithinQuietHours(
       timeZone: tz,
     });
   } catch {
+    return null;
+  }
+
+  if (timeFormatterCache.size >= MAX_TIMEZONE_FORMATTERS) {
+    const oldestTz = timeFormatterCache.keys().next().value;
+    if (oldestTz !== undefined) {
+      timeFormatterCache.delete(oldestTz);
+    }
+  }
+  timeFormatterCache.set(tz, formatter);
+  return formatter;
+}
+
+export function isWithinQuietHours(
+  quietHours: { start?: string; end?: string; timezone?: string } | null,
+  now: Date = new Date(),
+): boolean {
+  if (!quietHours?.start || !quietHours?.end) return false;
+
+  const tz = quietHours.timezone ?? 'UTC';
+  const formatter = getTimeFormatter(tz);
+  if (!formatter) {
     // Invalid IANA timezone string — fail open (treat as not in quiet hours)
     // instead of crashing the entire quiet-hours release loop.
     return false;

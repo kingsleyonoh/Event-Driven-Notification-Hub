@@ -75,8 +75,85 @@ export async function processDigestQueue(
     groups.get(key)!.push(row);
   }
 
-  // Cache tenant configs across groups in this sweep
+  // Batch-prefetch tenants, user preferences, and rule templates across all groups
+  // in this sweep to eliminate N+1 DB round-trips.
+  const tenantIds = new Set<string>();
+  const usersByTenant = new Map<string, Set<string>>();
+  const ruleIds = new Set<string>();
+
+  for (const [, items] of groups) {
+    const { tenantId, userId } = items[0];
+    tenantIds.add(tenantId);
+    let users = usersByTenant.get(tenantId);
+    if (!users) {
+      users = new Set<string>();
+      usersByTenant.set(tenantId, users);
+    }
+    users.add(userId);
+    for (const item of items.slice(0, MAX_PER_DIGEST)) {
+      if (item.ruleId && item.payload) {
+        ruleIds.add(item.ruleId);
+      }
+    }
+  }
+
   const tenantConfigCache = new Map<string, Record<string, unknown> | null>();
+  const prefsCache = new Map<string, typeof userPreferences.$inferSelect>();
+  const ruleTmplCache = new Map<string, { subject: string | null; body: string } | null>();
+  const digestTemplateCache = new Map<string, { subject: string | null; body: string } | null>();
+
+  if (tenantIds.size > 0) {
+    const tenantRows = await db
+      .select({ id: tenants.id, config: tenants.config })
+      .from(tenants)
+      .where(inArray(tenants.id, [...tenantIds]));
+    for (const t of tenantRows) {
+      tenantConfigCache.set(t.id, (t.config as Record<string, unknown> | null) ?? null);
+    }
+  }
+
+  for (const [tenantId, userIdSet] of usersByTenant) {
+    if (userIdSet.size === 0) continue;
+    const prefRows = await db
+      .select()
+      .from(userPreferences)
+      .where(
+        and(
+          eq(userPreferences.tenantId, tenantId),
+          inArray(userPreferences.userId, [...userIdSet]),
+        ),
+      );
+    for (const pref of prefRows) {
+      prefsCache.set(`${pref.tenantId}:${pref.userId}`, pref);
+    }
+  }
+
+  if (ruleIds.size > 0) {
+    const ruleRows = await db
+      .select({
+        ruleId: notificationRules.id,
+        tenantId: notificationRules.tenantId,
+        tmplTenantId: templates.tenantId,
+        subject: templates.subject,
+        body: templates.body,
+      })
+      .from(notificationRules)
+      .innerJoin(templates, eq(notificationRules.templateId, templates.id))
+      .where(
+        and(
+          inArray(notificationRules.id, [...ruleIds]),
+          inArray(notificationRules.tenantId, [...tenantIds]),
+        ),
+      );
+    for (const row of ruleRows) {
+      if (row.tmplTenantId === row.tenantId) {
+        ruleTmplCache.set(`${row.tenantId}:${row.ruleId}`, {
+          subject: row.subject,
+          body: row.body,
+        });
+      }
+    }
+  }
 
   let digestsSent = 0;
 
@@ -87,9 +164,14 @@ export async function processDigestQueue(
     // 3. Derive locale from the first notification's payload (Phase 7 7b — locale variants).
     const locale = pickLocale(items[0].payload);
 
-    // 4. Look up __digest template for this channel + locale. Fall back to 'en'
-    // variant if the locale-specific one is missing (matches H9 pipeline lookup chain).
-    const digestTmpl = await lookupDigestTemplate(db, tenantId, channelEnum, locale);
+    // 4. Look up __digest template for this channel + locale (cached per sweep).
+    // Fall back to 'en' variant if the locale-specific one is missing.
+    const digestTmplKey = `${tenantId}:${channelEnum}:${locale}`;
+    let digestTmpl = digestTemplateCache.get(digestTmplKey);
+    if (digestTmpl === undefined) {
+      digestTmpl = await lookupDigestTemplate(db, tenantId, channelEnum, locale);
+      digestTemplateCache.set(digestTmplKey, digestTmpl);
+    }
 
     if (!digestTmpl) {
       logger.warn(
@@ -100,11 +182,8 @@ export async function processDigestQueue(
       continue;
     }
 
-    // 5. Look up user delivery address for this channel
-    const [prefs] = await db
-      .select()
-      .from(userPreferences)
-      .where(and(eq(userPreferences.tenantId, tenantId), eq(userPreferences.userId, userId)));
+    // 5. Look up user delivery address for this channel (from sweep prefetch)
+    const prefs = prefsCache.get(`${tenantId}:${userId}`);
 
     const recipient = pickRecipient(prefs, channel);
     if (!recipient) {
@@ -128,22 +207,11 @@ export async function processDigestQueue(
       continue;
     }
 
-    // 5.6 Load tenant config so sandbox: true and per-tenant channel credentials apply
-    if (!tenantConfigCache.has(tenantId)) {
-      const [tenant] = await db
-        .select({ config: tenants.config })
-        .from(tenants)
-        .where(eq(tenants.id, tenantId))
-        .limit(1);
-      tenantConfigCache.set(
-        tenantId,
-        (tenant?.config as Record<string, unknown> | null) ?? null,
-      );
-    }
+    // 5.6 Load tenant config from sweep prefetch so sandbox: true and per-tenant channel credentials apply
     const tenantConfig = tenantConfigCache.get(tenantId) ?? null;
 
     // 6. Render each child notification (best-effort — per-item failures soft-fall)
-    const rendered = await renderChildren(db, items.slice(0, MAX_PER_DIGEST), channel);
+    const rendered = await renderChildren(db, items.slice(0, MAX_PER_DIGEST), channel, ruleTmplCache);
 
     // 7. Compose digest context + render outer template
     const truncated = items.length > MAX_PER_DIGEST;
@@ -295,9 +363,9 @@ async function renderChildren(
   db: Database,
   items: DigestItem[],
   digestChannel: string,
+  ruleTmplCache: Map<string, { subject: string | null; body: string } | null>,
 ): Promise<{ subject: string | null; body: string; event_type: string; channel: string; created_at: string }[]> {
   const out: { subject: string | null; body: string; event_type: string; channel: string; created_at: string }[] = [];
-  const ruleTmplCache = new Map<string, { subject: string | null; body: string } | null>();
 
   for (const item of items) {
     if (!item.ruleId || !item.payload) {

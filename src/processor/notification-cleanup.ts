@@ -16,15 +16,15 @@ export async function cleanupOldNotifications(
     .delete(digestQueue)
     .where(lt(digestQueue.createdAt, cutoff));
 
-  // Delete old notifications
-  const deleted = await db
+  // Delete old notifications without returning every deleted UUID row into memory
+  const result = await db
     .delete(notifications)
-    .where(lt(notifications.createdAt, cutoff))
-    .returning({ id: notifications.id });
+    .where(lt(notifications.createdAt, cutoff));
+  const deletedCount = result.count ?? 0;
 
-  if (deleted.length > 0) {
-    logger.info({ count: deleted.length, retentionDays }, 'cleaned up old notifications');
+  if (deletedCount > 0) {
+    logger.info({ count: deletedCount, retentionDays }, 'cleaned up old notifications');
   }
 
-  return deleted.length;
+  return deletedCount;
 }

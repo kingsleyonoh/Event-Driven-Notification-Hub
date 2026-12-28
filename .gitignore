@@ -11,6 +11,18 @@ build/
 .env
 .env.local
 .env.*.local
+.env.production
+.env.development
+.env.staging
+.env.prod
+
+# Security-sensitive files (certificates, keys, credentials)
+*.key
+*.pem
+*.cert
+*.p12
+*.pfx
+credentials.json
 
 # IDE
 .vscode/

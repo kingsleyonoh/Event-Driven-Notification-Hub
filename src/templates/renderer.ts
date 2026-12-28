@@ -55,11 +55,34 @@ const CAPACITY_COLORS: Record<string, {
   },
 };
 
+const MAX_COMPILED_TEMPLATES = 512;
+const compiledTemplateCache = new Map<string, Handlebars.TemplateDelegate>();
+
+function getCompiledTemplate(templateStr: string): Handlebars.TemplateDelegate {
+  const cached = compiledTemplateCache.get(templateStr);
+  if (cached) {
+    // Refresh insertion order for LRU eviction.
+    compiledTemplateCache.delete(templateStr);
+    compiledTemplateCache.set(templateStr, cached);
+    return cached;
+  }
+
+  const compiled = Handlebars.compile(templateStr, { noEscape: false });
+  if (compiledTemplateCache.size >= MAX_COMPILED_TEMPLATES) {
+    const oldestKey = compiledTemplateCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      compiledTemplateCache.delete(oldestKey);
+    }
+  }
+  compiledTemplateCache.set(templateStr, compiled);
+  return compiled;
+}
+
 export function renderTemplate(
   templateStr: string,
   payload: RenderPayload,
 ): string {
-  const compiled = Handlebars.compile(templateStr, { noEscape: false });
+  const compiled = getCompiledTemplate(templateStr);
   return compiled(normalizeRenderPayload(payload));
 }
 
