@@ -1,4 +1,4 @@
-import { eq, and } from 'drizzle-orm';
+import { eq, and, inArray } from 'drizzle-orm';
 import {
   notifications,
   notificationRules,
@@ -15,6 +15,14 @@ import type { Database } from '../db/client.js';
 
 const logger = createLogger('quiet-hours-release');
 
+type RuleTemplateRow = {
+  subject: string | null;
+  body: string;
+  bodyText: string | null;
+  replyTo: string | null;
+  fromDomainOverride: string | null;
+};
+
 export async function releaseHeldNotifications(
   db: Database,
   dispatchConfig?: DispatchConfig,
@@ -27,39 +35,61 @@ export async function releaseHeldNotifications(
 
   if (held.length === 0) return 0;
 
-  // Cache tenant configs for the duration of this sweep
-  const tenantConfigCache = new Map<string, Record<string, unknown> | null>();
-
-  let released = 0;
+  // Batch-prefetch tenants, user preferences, and rule templates for this sweep
+  // to eliminate N+1 DB queries when releasing a backlog of held notifications.
+  const tenantIds = new Set<string>();
+  const usersByTenant = new Map<string, Set<string>>();
+  const ruleIds = new Set<string>();
 
   for (const notif of held) {
-    // 2. Look up user's quiet hours
-    const [prefs] = await db
+    tenantIds.add(notif.tenantId);
+    let users = usersByTenant.get(notif.tenantId);
+    if (!users) {
+      users = new Set<string>();
+      usersByTenant.set(notif.tenantId, users);
+    }
+    users.add(notif.recipient);
+    if (notif.ruleId && notif.payload) {
+      ruleIds.add(notif.ruleId);
+    }
+  }
+
+  const tenantConfigCache = new Map<string, Record<string, unknown> | null>();
+  const prefsCache = new Map<string, typeof userPreferences.$inferSelect>();
+  const ruleTmplCache = new Map<string, RuleTemplateRow | null>();
+
+  if (tenantIds.size > 0) {
+    const tenantRows = await db
+      .select({ id: tenants.id, config: tenants.config })
+      .from(tenants)
+      .where(inArray(tenants.id, [...tenantIds]));
+    for (const t of tenantRows) {
+      tenantConfigCache.set(t.id, (t.config as Record<string, unknown> | null) ?? null);
+    }
+  }
+
+  for (const [tenantId, userIdSet] of usersByTenant) {
+    if (userIdSet.size === 0) continue;
+    const prefRows = await db
       .select()
       .from(userPreferences)
       .where(
         and(
-          eq(userPreferences.tenantId, notif.tenantId),
-          eq(userPreferences.userId, notif.recipient),
+          eq(userPreferences.tenantId, tenantId),
+          inArray(userPreferences.userId, [...userIdSet]),
         ),
       );
-
-    // If still in quiet hours, skip
-    if (prefs && isWithinQuietHours(prefs.quietHours)) {
-      continue;
+    for (const pref of prefRows) {
+      prefsCache.set(`${pref.tenantId}:${pref.userId}`, pref);
     }
+  }
 
-    // 3. Look up rule's template to re-render (tenant-scoped)
-    if (!notif.ruleId || !notif.payload) {
-      await db
-        .update(notifications)
-        .set({ status: 'failed', errorMessage: 'missing rule or payload for re-render' })
-        .where(eq(notifications.id, notif.id));
-      continue;
-    }
-
-    const [ruleTmpl] = await db
+  if (ruleIds.size > 0) {
+    const ruleRows = await db
       .select({
+        ruleId: notificationRules.id,
+        tenantId: notificationRules.tenantId,
+        tmplTenantId: templates.tenantId,
         subject: templates.subject,
         body: templates.body,
         bodyText: templates.bodyText,
@@ -70,11 +100,44 @@ export async function releaseHeldNotifications(
       .innerJoin(templates, eq(notificationRules.templateId, templates.id))
       .where(
         and(
-          eq(notificationRules.id, notif.ruleId),
-          eq(notificationRules.tenantId, notif.tenantId),
-          eq(templates.tenantId, notif.tenantId),
+          inArray(notificationRules.id, [...ruleIds]),
+          inArray(notificationRules.tenantId, [...tenantIds]),
         ),
       );
+    for (const row of ruleRows) {
+      if (row.tmplTenantId === row.tenantId) {
+        ruleTmplCache.set(`${row.tenantId}:${row.ruleId}`, {
+          subject: row.subject,
+          body: row.body,
+          bodyText: row.bodyText,
+          replyTo: row.replyTo,
+          fromDomainOverride: row.fromDomainOverride,
+        });
+      }
+    }
+  }
+
+  let released = 0;
+
+  for (const notif of held) {
+    // 2. Look up user's quiet hours (from sweep prefetch)
+    const prefs = prefsCache.get(`${notif.tenantId}:${notif.recipient}`);
+
+    // If still in quiet hours, skip
+    if (prefs && isWithinQuietHours(prefs.quietHours)) {
+      continue;
+    }
+
+    // 3. Look up rule's template to re-render (tenant-scoped, from sweep prefetch)
+    if (!notif.ruleId || !notif.payload) {
+      await db
+        .update(notifications)
+        .set({ status: 'failed', errorMessage: 'missing rule or payload for re-render' })
+        .where(eq(notifications.id, notif.id));
+      continue;
+    }
+
+    const ruleTmpl = ruleTmplCache.get(`${notif.tenantId}:${notif.ruleId}`) ?? null;
 
     if (!ruleTmpl) {
       await db
@@ -105,18 +168,7 @@ export async function releaseHeldNotifications(
       continue;
     }
 
-    // 6. Load tenant config (honoring sandbox: true, per-tenant keys, fromDomains, telegram)
-    if (!tenantConfigCache.has(notif.tenantId)) {
-      const [tenant] = await db
-        .select({ config: tenants.config })
-        .from(tenants)
-        .where(eq(tenants.id, notif.tenantId))
-        .limit(1);
-      tenantConfigCache.set(
-        notif.tenantId,
-        (tenant?.config as Record<string, unknown> | null) ?? null,
-      );
-    }
+    // 6. Load tenant config from sweep prefetch (honoring sandbox: true, per-tenant keys, fromDomains, telegram)
     const tenantConfig = tenantConfigCache.get(notif.tenantId) ?? null;
 
     // 7. Re-render
