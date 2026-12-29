@@ -111,4 +111,24 @@ describe('sendTelegram', () => {
     expect(result.error).not.toContain(config.botToken);
     expect(result.error).toContain('/bot***/sendMessage');
   });
+
+  it('redacts literal botToken and bare bot<digits>:<token> patterns without leading slash', async () => {
+    const rawTokenConfig: TelegramConfig = {
+      botToken: '123456789:SECRET-RAW-TOKEN_abc',
+      botUsername: 'test_bot',
+    };
+    globalThis.fetch = vi.fn().mockRejectedValue(
+      new Error(`auth failed token=${rawTokenConfig.botToken} other=bot987654:OTHER_TOKEN-1`),
+    );
+
+    const { sendTelegram } = await import('./telegram.js');
+
+    const result = await sendTelegram(chatId, 'Alert', 'body', rawTokenConfig);
+
+    expect(result.success).toBe(false);
+    expect(result.error).not.toContain(rawTokenConfig.botToken);
+    expect(result.error).not.toContain('987654:OTHER_TOKEN-1');
+    expect(result.error).toContain('token=***');
+    expect(result.error).toContain('other=bot***');
+  });
 });

@@ -149,7 +149,7 @@ export async function processNotification(
     typeof payload?.locale === 'string' && payload.locale.trim().length > 0
       ? (payload.locale as string).trim()
       : 'en';
-  const requestedLocale = rawLocale.toLowerCase();
+  const requestedLocale = rawLocale.replace(/_/g, '-').toLowerCase();
   const baseLocale = requestedLocale.includes('-')
     ? requestedLocale.split('-')[0]
     : null;

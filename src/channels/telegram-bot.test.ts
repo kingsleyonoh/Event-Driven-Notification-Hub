@@ -190,6 +190,12 @@ describe('pollTelegramUpdates', () => {
       new Error('fetch failed: https://api.telegram.org/botbot123:TEST-TOKEN/getUpdates'),
     );
     await expect(pollTelegramUpdates(db, new Map())).resolves.toBeUndefined();
+
+    // Also covers bare literal botToken and bot<digits>:<token> without a leading slash.
+    globalThis.fetch = vi.fn().mockRejectedValue(
+      new Error('auth failed token=bot123:TEST-TOKEN other=bot987654:OTHER_TOKEN-1'),
+    );
+    await expect(pollTelegramUpdates(db, new Map())).resolves.toBeUndefined();
   });
 });
 

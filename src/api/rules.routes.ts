@@ -3,7 +3,7 @@ import { eq, and } from 'drizzle-orm';
 import { notificationRules, templates } from '../db/schema.js';
 import { createRuleSchema, updateRuleSchema } from './schemas.js';
 import { ValidationError, NotFoundError, ConflictError } from '../lib/errors.js';
-import { assertUuid } from '../lib/validation.js';
+import { assertUuid, getPgErrorCode } from '../lib/validation.js';
 import type { Database } from '../db/client.js';
 
 interface RulesRoutesOptions {
@@ -63,8 +63,7 @@ export const rulesRoutes = fp<RulesRoutesOptions>(async (app, opts) => {
 
       return reply.status(201).send({ rule });
     } catch (err: unknown) {
-      const cause = (err as { cause?: { code?: string } }).cause;
-      if (cause?.code === '23505') {
+      if (getPgErrorCode(err) === '23505') {
         throw new ConflictError('A rule with this event_type, channel, and recipient already exists');
       }
       throw err;
@@ -139,8 +138,7 @@ export const rulesRoutes = fp<RulesRoutesOptions>(async (app, opts) => {
         )
         .returning();
     } catch (err: unknown) {
-      const cause = (err as { cause?: { code?: string } }).cause;
-      if (cause?.code === '23505') {
+      if (getPgErrorCode(err) === '23505') {
         throw new ConflictError('A rule with this event_type, channel, and recipient already exists');
       }
       throw err;

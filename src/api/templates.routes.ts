@@ -3,7 +3,7 @@ import { eq, and, sql } from 'drizzle-orm';
 import { templates } from '../db/schema.js';
 import { createTemplateSchema, updateTemplateSchema, previewTemplateSchema, listTemplatesQuerySchema } from './schemas.js';
 import { ValidationError, NotFoundError, ConflictError } from '../lib/errors.js';
-import { assertUuid } from '../lib/validation.js';
+import { assertUuid, getPgErrorCode } from '../lib/validation.js';
 import { renderSubjectAndBody } from '../templates/renderer.js';
 import type { Database } from '../db/client.js';
 
@@ -42,8 +42,7 @@ export const templatesRoutes = fp<TemplatesRoutesOptions>(async (app, opts) => {
 
       return reply.status(201).send({ template });
     } catch (err: unknown) {
-      const cause = (err as { cause?: { code?: string } }).cause;
-      if (cause?.code === '23505') {
+      if (getPgErrorCode(err) === '23505') {
         throw new ConflictError('A template with this name already exists for this tenant');
       }
       throw err;
@@ -130,8 +129,7 @@ export const templatesRoutes = fp<TemplatesRoutesOptions>(async (app, opts) => {
         )
         .returning();
     } catch (err: unknown) {
-      const cause = (err as { cause?: { code?: string } }).cause;
-      if (cause?.code === '23505') {
+      if (getPgErrorCode(err) === '23505') {
         throw new ConflictError('A template with this name, locale, and channel already exists for this tenant');
       }
       throw err;
@@ -172,8 +170,7 @@ export const templatesRoutes = fp<TemplatesRoutesOptions>(async (app, opts) => {
           ),
         );
     } catch (err: unknown) {
-      const cause = (err as { cause?: { code?: string } }).cause;
-      if (cause?.code === '23503') {
+      if (getPgErrorCode(err) === '23503') {
         throw new ConflictError('Cannot delete template — it is referenced by one or more rules');
       }
       throw err;

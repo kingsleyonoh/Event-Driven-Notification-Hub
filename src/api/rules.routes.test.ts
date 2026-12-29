@@ -184,6 +184,32 @@ describe('Rules CRUD API', () => {
     expect(response.statusCode).toBe(404);
   });
 
+  it('PUT /api/rules/:id — returns 409 CONFLICT when updating to duplicate rule tuple', async () => {
+    await createTestRule(db, tenant.id, template.id, {
+      eventType: 'dup.put.a',
+      channel: 'email',
+      recipientType: 'static',
+      recipientValue: 'dup-put@example.com',
+    });
+    const ruleB = await createTestRule(db, tenant.id, template.id, {
+      eventType: 'dup.put.b',
+      channel: 'email',
+      recipientType: 'static',
+      recipientValue: 'dup-put@example.com',
+    });
+
+    const app = await buildTestApp();
+    const response = await app.inject({
+      method: 'PUT',
+      url: `/api/rules/${ruleB.id}`,
+      headers: headers(),
+      payload: { event_type: 'dup.put.a' },
+    });
+
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error.code).toBe('CONFLICT');
+  });
+
   it('DELETE /api/rules/:id — deletes a rule', async () => {
     const app = await buildTestApp();
     const response = await app.inject({

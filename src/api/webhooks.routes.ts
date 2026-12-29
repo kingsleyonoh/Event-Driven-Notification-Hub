@@ -7,7 +7,7 @@ import {
   type DeliveryCallbackEvent,
 } from '../channels/delivery-callback.js';
 import { createLogger } from '../lib/logger.js';
-import { isUuid } from '../lib/validation.js';
+import { getPgErrorCode, isUuid } from '../lib/validation.js';
 import type { Database } from '../db/client.js';
 
 const logger = createLogger('webhooks');
@@ -31,6 +31,9 @@ function recordSvixId(cache: Map<string, number>, svixId: string, nowMs: number)
     return false; // Duplicate within replay window
   }
 
+  // Delete before re-inserting so insertion-order tail placement holds even
+  // if the key already existed across clock adjustments.
+  cache.delete(svixId);
   if (cache.size >= MAX_REPLAY_CACHE_ENTRIES) {
     const oldest = cache.keys().next().value;
     if (oldest !== undefined) cache.delete(oldest);
@@ -139,110 +142,114 @@ export const webhookRoutes: FastifyPluginAsync<WebhookRoutesOptions> = async (ap
       return reply.status(200).send({ received: true, duplicate: true });
     }
 
-    const eventType = body.type;
-    const data = body.data ?? {};
-    const resendEmailId = typeof data.email_id === 'string' ? data.email_id : null;
-
-    if (!eventType || !resendEmailId) {
-      logger.warn({ eventType, hasEmailId: !!resendEmailId }, 'Resend webhook missing type or email_id');
-      // Still 200 — Resend retries on non-2xx; malformed payloads are user-error not transport.
-      return reply.status(200).send({ received: true, ignored: true });
-    }
-
-    // Correlate back to our notification via custom headers we set at send time.
-    const customHeaders = normalizeHeaders(data.headers);
-    const rawNotificationId = customHeaders['x-hub-notification-id'] ?? null;
-    const notificationId =
-      rawNotificationId && isUuid(rawNotificationId) ? rawNotificationId : null;
-    if (rawNotificationId && !notificationId) {
-      logger.warn(
-        { resendEmailId, eventType, rawNotificationId },
-        'Resend webhook carried non-UUID X-Hub-Notification-ID — clearing correlation id',
-      );
-    }
-    const tenantId = customHeaders['x-hub-tenant-id'] ?? null;
-
-    // If we have a tenant-id from the headers, use it. Otherwise we cannot
-    // tenant-scope the row — for now, drop the event with a warning (matching
-    // the H4 spec note that batch 013 will handle the cross-tenant lookup case).
-    if (!tenantId) {
-      logger.warn({ resendEmailId, eventType }, 'Resend webhook missing X-Hub-Tenant-ID — cannot tenant-scope event');
-      return reply.status(200).send({ received: true, ignored: true });
-    }
-
-    // INSERT the audit row. Unknown tenantId or deleted notificationId FK errors
-    // return 200 ignored so Resend does not retry endlessly on stale headers.
     try {
-      await db.insert(emailDeliveryEvents).values({
-        tenantId,
-        notificationId,
-        resendEmailId,
-        eventType,
-        rawPayload: body as unknown as Record<string, unknown>,
-      });
-    } catch (err: unknown) {
-      const cause = (err as { cause?: { code?: string } }).cause;
-      if (cause?.code === '23503') {
-        logger.warn(
-          { tenantId, notificationId, resendEmailId, eventType },
-          'Resend webhook referenced unknown tenant or notification FK — ignoring',
-        );
+      const eventType = body.type;
+      const data = body.data ?? {};
+      const resendEmailId = typeof data.email_id === 'string' ? data.email_id : null;
+
+      if (!eventType || !resendEmailId) {
+        logger.warn({ eventType, hasEmailId: !!resendEmailId }, 'Resend webhook missing type or email_id');
+        // Still 200 — Resend retries on non-2xx; malformed payloads are user-error not transport.
         return reply.status(200).send({ received: true, ignored: true });
       }
-      throw err;
-    }
 
-    // UPDATE the notification row's status / delivered_at / bounce_type.
-    if (notificationId) {
-      await applyNotificationStateFromEvent(db, tenantId, notificationId, eventType, body);
-    }
-
-    // Phase 7 H10 — auto-add to tenant_suppressions on hard bounce / complaint.
-    // Idempotent via UNIQUE(tenant_id, recipient) + ON CONFLICT DO NOTHING.
-    const suppressionReason = suppressionReasonFor(eventType, body);
-    if (suppressionReason) {
-      const recipient = await resolveBounceRecipient(db, tenantId, notificationId, body);
-      if (recipient) {
-        await db
-          .insert(tenantSuppressions)
-          .values({
-            tenantId,
-            recipient: recipient.toLowerCase(),
-            reason: suppressionReason,
-          })
-          .onConflictDoNothing({
-            target: [tenantSuppressions.tenantId, tenantSuppressions.recipient],
-          });
-        logger.info(
-          { tenantId, recipient, reason: suppressionReason },
-          'tenant_suppressions row inserted (or kept) from webhook',
-        );
-      } else {
+      // Correlate back to our notification via custom headers we set at send time.
+      const customHeaders = normalizeHeaders(data.headers);
+      const rawNotificationId = customHeaders['x-hub-notification-id'] ?? null;
+      const notificationId =
+        rawNotificationId && isUuid(rawNotificationId) ? rawNotificationId : null;
+      if (rawNotificationId && !notificationId) {
         logger.warn(
-          { tenantId, eventType, notificationId },
-          'cannot resolve recipient for suppression — skipping',
+          { resendEmailId, eventType, rawNotificationId },
+          'Resend webhook carried non-UUID X-Hub-Notification-ID — clearing correlation id',
         );
       }
+      const tenantId = customHeaders['x-hub-tenant-id'] ?? null;
+
+      // If we have a tenant-id from the headers, use it. Otherwise we cannot
+      // tenant-scope the row — for now, drop the event with a warning (matching
+      // the H4 spec note that batch 013 will handle the cross-tenant lookup case).
+      if (!tenantId) {
+        logger.warn({ resendEmailId, eventType }, 'Resend webhook missing X-Hub-Tenant-ID — cannot tenant-scope event');
+        return reply.status(200).send({ received: true, ignored: true });
+      }
+
+      // INSERT the audit row. Unknown tenantId or deleted notificationId FK errors
+      // return 200 ignored so Resend does not retry endlessly on stale headers.
+      try {
+        await db.insert(emailDeliveryEvents).values({
+          tenantId,
+          notificationId,
+          resendEmailId,
+          eventType,
+          rawPayload: body as unknown as Record<string, unknown>,
+        });
+      } catch (err: unknown) {
+        if (getPgErrorCode(err) === '23503') {
+          logger.warn(
+            { tenantId, notificationId, resendEmailId, eventType },
+            'Resend webhook referenced unknown tenant or notification FK — ignoring',
+          );
+          return reply.status(200).send({ received: true, ignored: true });
+        }
+        throw err;
+      }
+
+      // UPDATE the notification row's status / delivered_at / bounce_type.
+      if (notificationId) {
+        await applyNotificationStateFromEvent(db, tenantId, notificationId, eventType, body);
+      }
+
+      // Phase 7 H10 — auto-add to tenant_suppressions on hard bounce / complaint.
+      // Idempotent via UNIQUE(tenant_id, recipient) + ON CONFLICT DO NOTHING.
+      const suppressionReason = suppressionReasonFor(eventType, body);
+      if (suppressionReason) {
+        const recipient = await resolveBounceRecipient(db, tenantId, notificationId, body);
+        if (recipient) {
+          await db
+            .insert(tenantSuppressions)
+            .values({
+              tenantId,
+              recipient: recipient.toLowerCase(),
+              reason: suppressionReason,
+            })
+            .onConflictDoNothing({
+              target: [tenantSuppressions.tenantId, tenantSuppressions.recipient],
+            });
+          logger.info(
+            { tenantId, recipient, reason: suppressionReason },
+            'tenant_suppressions row inserted (or kept) from webhook',
+          );
+        } else {
+          logger.warn(
+            { tenantId, eventType, notificationId },
+            'cannot resolve recipient for suppression — skipping',
+          );
+        }
+      }
+
+      // Fire-and-forget callback dispatch — never await; never block the 200.
+      const callbackEvent: DeliveryCallbackEvent = {
+        event_type: eventType,
+        resend_email_id: resendEmailId,
+        notification_id: notificationId,
+        payload: body,
+        created_at: typeof body.created_at === 'string'
+          ? body.created_at
+          : new Date().toISOString(),
+      };
+      void dispatchDeliveryCallback(db, tenantId, callbackEvent).catch((err) => {
+        logger.warn(
+          { tenantId, resendEmailId, err: err instanceof Error ? err.message : String(err) },
+          'delivery callback dispatch threw',
+        );
+      });
+
+      return reply.status(200).send({ received: true });
+    } catch (err) {
+      if (svixId) seenSvixIds.delete(svixId);
+      throw err;
     }
-
-    // Fire-and-forget callback dispatch — never await; never block the 200.
-    const callbackEvent: DeliveryCallbackEvent = {
-      event_type: eventType,
-      resend_email_id: resendEmailId,
-      notification_id: notificationId,
-      payload: body,
-      created_at: typeof body.created_at === 'string'
-        ? body.created_at
-        : new Date().toISOString(),
-    };
-    void dispatchDeliveryCallback(db, tenantId, callbackEvent).catch((err) => {
-      logger.warn(
-        { tenantId, resendEmailId, err: err instanceof Error ? err.message : String(err) },
-        'delivery callback dispatch threw',
-      );
-    });
-
-    return reply.status(200).send({ received: true });
   });
 };
 

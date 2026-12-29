@@ -353,5 +353,22 @@ describe('Suppressions API — GET /api/suppressions', () => {
       headers: headers(),
     });
     expect(badCursorRes.statusCode).toBe(400);
+
+    for (const invalidDate of ['2026-99-99T99:99:99', '2026-02-30T12:00:00']) {
+      const outOfRangeCursor = Buffer.from(
+        JSON.stringify({
+          createdAtText: invalidDate,
+          id: '00000000-0000-0000-0000-000000000001',
+        }),
+        'utf8',
+      ).toString('base64url');
+      const res = await app.inject({
+        method: 'GET',
+        url: `/api/suppressions?cursor=${outOfRangeCursor}`,
+        headers: headers(),
+      });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error.code).toBe('VALIDATION_ERROR');
+    }
   });
 });

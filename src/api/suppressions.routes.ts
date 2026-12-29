@@ -37,8 +37,35 @@ function decodeCursor(cursor: string): CursorShape | null {
     if (
       typeof parsed.createdAtText !== 'string' ||
       typeof parsed.id !== 'string' ||
-      !isUuid(parsed.id) ||
-      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?$/.test(parsed.createdAtText)
+      !isUuid(parsed.id)
+    ) {
+      return null;
+    }
+    const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,6})?$/.exec(
+      parsed.createdAtText,
+    );
+    if (!match) return null;
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const hour = Number(match[4]);
+    const minute = Number(match[5]);
+    const second = Number(match[6]);
+    if (
+      month < 1 || month > 12 ||
+      day < 1 || day > 31 ||
+      hour > 23 || minute > 59 || second > 59
+    ) {
+      return null;
+    }
+    const dt = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+    if (
+      dt.getUTCFullYear() !== year ||
+      dt.getUTCMonth() !== month - 1 ||
+      dt.getUTCDate() !== day ||
+      dt.getUTCHours() !== hour ||
+      dt.getUTCMinutes() !== minute ||
+      dt.getUTCSeconds() !== second
     ) {
       return null;
     }

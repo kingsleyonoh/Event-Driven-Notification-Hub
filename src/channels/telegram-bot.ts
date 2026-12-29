@@ -7,9 +7,14 @@ import type { Database } from '../db/client.js';
 const logger = createLogger('telegram-bot');
 const TELEGRAM_POLL_TIMEOUT_MS = 10_000;
 
-function sanitizeTelegramError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
-  return raw.replace(/\/bot[^/\s]+/gi, '/bot***');
+function sanitizeTelegramError(err: unknown, botToken?: string): string {
+  let raw = err instanceof Error ? err.message : String(err);
+  if (botToken) {
+    raw = raw.split(botToken).join('***');
+  }
+  return raw
+    .replace(/\/bot[^/\s]+/gi, '/bot***')
+    .replace(/\bbot\d+:[A-Za-z0-9_-]+/gi, 'bot***');
 }
 
 interface BotState {
@@ -106,7 +111,7 @@ export async function pollTelegramUpdates(
       }
     } catch (err) {
       logger.error(
-        { tenantId: tenant.id, error: sanitizeTelegramError(err) },
+        { tenantId: tenant.id, error: sanitizeTelegramError(err, state.botToken) },
         'telegram poll failed',
       );
     }

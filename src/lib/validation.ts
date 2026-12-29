@@ -11,3 +11,11 @@ export function assertUuid(value: string, label = 'id'): void {
     throw new ValidationError(`Invalid ${label}: must be a UUID`, [`${label}: expected UUID`]);
   }
 }
+
+export function getPgErrorCode(err: unknown): string | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  const record = err as { code?: unknown; cause?: { code?: unknown } };
+  if (typeof record.cause?.code === 'string') return record.cause.code;
+  if (typeof record.code === 'string') return record.code;
+  return undefined;
+}

@@ -273,6 +273,23 @@ describe('processNotification — locale resolution (Phase 7 H9)', () => {
       .from(notifications)
       .where(eq(notifications.eventId, event.event_id));
     expect(notif.subject).toBe('Deutsch Lukas');
+
+    // POSIX underscore locale (e.g. de_AT) should normalize to de-at -> de -> en.
+    const posixEvent = makeEvent(tenantA.id, {
+      event_type: rule.eventType,
+      payload: { name: 'Hannah', locale: 'de_AT' },
+    });
+
+    await processNotification(db, posixEvent, rule, 'at@example.com', {
+      dedupWindowMinutes: 60,
+      digestSchedule: 'daily',
+    });
+
+    const [posixNotif] = await db
+      .select()
+      .from(notifications)
+      .where(eq(notifications.eventId, posixEvent.event_id));
+    expect(posixNotif.subject).toBe('Deutsch Hannah');
   });
 
   it('scopes locale sibling lookup by rule channel so telegram templates never match email rules', async () => {

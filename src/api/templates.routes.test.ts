@@ -182,6 +182,30 @@ describe('Templates CRUD API', () => {
     expect(response.statusCode).toBe(404);
   });
 
+  it('PUT /api/templates/:id — returns 409 CONFLICT when updating to duplicate (name, locale, channel)', async () => {
+    await createTestTemplate(db, tenant.id, {
+      name: 'dup-put-tmpl-a',
+      channel: 'email',
+      locale: 'en',
+    });
+    const tmplB = await createTestTemplate(db, tenant.id, {
+      name: 'dup-put-tmpl-b',
+      channel: 'email',
+      locale: 'en',
+    });
+
+    const app = await buildTestApp();
+    const response = await app.inject({
+      method: 'PUT',
+      url: `/api/templates/${tmplB.id}`,
+      headers: headers(),
+      payload: { name: 'dup-put-tmpl-a' },
+    });
+
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error.code).toBe('CONFLICT');
+  });
+
   it('DELETE /api/templates/:id — deletes a template', async () => {
     // Create a disposable template
     const app = await buildTestApp();

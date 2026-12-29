@@ -4,9 +4,14 @@ import type { DispatchResult } from './dispatcher.js';
 const logger = createLogger('telegram');
 const TELEGRAM_TIMEOUT_MS = 10_000;
 
-function sanitizeTelegramError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : 'unknown telegram error';
-  return raw.replace(/\/bot[^/\s]+/gi, '/bot***');
+function sanitizeTelegramError(err: unknown, botToken?: string): string {
+  let raw = err instanceof Error ? err.message : 'unknown telegram error';
+  if (botToken) {
+    raw = raw.split(botToken).join('***');
+  }
+  return raw
+    .replace(/\/bot[^/\s]+/gi, '/bot***')
+    .replace(/\bbot\d+:[A-Za-z0-9_-]+/gi, 'bot***');
 }
 
 export interface TelegramConfig {
@@ -40,7 +45,10 @@ export async function sendTelegram(
     const data = await response.json();
 
     if (!response.ok || !data.ok) {
-      const errorMsg = sanitizeTelegramError(new Error(data.description ?? `HTTP ${response.status}`));
+      const errorMsg = sanitizeTelegramError(
+        new Error(data.description ?? `HTTP ${response.status}`),
+        config.botToken,
+      );
       logger.error({ chatId, error: errorMsg }, 'telegram send failed');
       return { success: false, error: errorMsg };
     }
@@ -48,7 +56,7 @@ export async function sendTelegram(
     logger.info({ chatId, messageId: data.result?.message_id }, 'telegram sent');
     return { success: true };
   } catch (err) {
-    const message = sanitizeTelegramError(err);
+    const message = sanitizeTelegramError(err, config.botToken);
     logger.error({ chatId, error: message }, 'telegram send threw');
     return { success: false, error: message };
   }
