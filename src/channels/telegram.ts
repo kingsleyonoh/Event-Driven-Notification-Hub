@@ -2,6 +2,12 @@ import { createLogger } from '../lib/logger.js';
 import type { DispatchResult } from './dispatcher.js';
 
 const logger = createLogger('telegram');
+const TELEGRAM_TIMEOUT_MS = 10_000;
+
+function sanitizeTelegramError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : 'unknown telegram error';
+  return raw.replace(/\/bot[^/\s]+/gi, '/bot***');
+}
 
 export interface TelegramConfig {
   botToken: string;
@@ -27,13 +33,14 @@ export async function sendTelegram(
           text,
           parse_mode: 'Markdown',
         }),
+        signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
       },
     );
 
     const data = await response.json();
 
     if (!response.ok || !data.ok) {
-      const errorMsg = data.description ?? `HTTP ${response.status}`;
+      const errorMsg = sanitizeTelegramError(new Error(data.description ?? `HTTP ${response.status}`));
       logger.error({ chatId, error: errorMsg }, 'telegram send failed');
       return { success: false, error: errorMsg };
     }
@@ -41,7 +48,7 @@ export async function sendTelegram(
     logger.info({ chatId, messageId: data.result?.message_id }, 'telegram sent');
     return { success: true };
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'unknown telegram error';
+    const message = sanitizeTelegramError(err);
     logger.error({ chatId, error: message }, 'telegram send threw');
     return { success: false, error: message };
   }

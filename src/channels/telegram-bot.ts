@@ -5,6 +5,12 @@ import { createLogger } from '../lib/logger.js';
 import type { Database } from '../db/client.js';
 
 const logger = createLogger('telegram-bot');
+const TELEGRAM_POLL_TIMEOUT_MS = 10_000;
+
+function sanitizeTelegramError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  return raw.replace(/\/bot[^/\s]+/gi, '/bot***');
+}
 
 interface BotState {
   tenantId: string;
@@ -33,11 +39,26 @@ export async function pollTelegramUpdates(
     }
 
     const state = botStates.get(key)!;
+    // Refresh cached token if tenant rotated credentials.
+    if (state.botToken !== botToken) {
+      state.botToken = botToken;
+    }
 
     try {
       const response = await fetch(
-        `https://api.telegram.org/bot${botToken}/getUpdates?offset=${state.offset}&timeout=0`,
+        `https://api.telegram.org/bot${state.botToken}/getUpdates?offset=${state.offset}&timeout=0`,
+        { signal: AbortSignal.timeout(TELEGRAM_POLL_TIMEOUT_MS) },
       );
+
+      if (!response.ok) {
+        await response.body?.cancel?.().catch(() => {});
+        logger.warn(
+          { tenantId: tenant.id, status: response.status },
+          'telegram poll returned non-2xx',
+        );
+        continue;
+      }
+
       const data = await response.json();
 
       if (!data.ok || !Array.isArray(data.result)) continue;
@@ -78,14 +99,14 @@ export async function pollTelegramUpdates(
           );
         } else {
           logger.warn(
-            { tenantId: tenant.id, token },
+            { tenantId: tenant.id },
             'unknown telegram link token',
           );
         }
       }
     } catch (err) {
       logger.error(
-        { tenantId: tenant.id, error: err },
+        { tenantId: tenant.id, error: sanitizeTelegramError(err) },
         'telegram poll failed',
       );
     }

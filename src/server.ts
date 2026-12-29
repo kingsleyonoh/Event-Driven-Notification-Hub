@@ -36,6 +36,7 @@ export async function buildApp(overrides?: { config?: Config; db?: Database }) {
 
   const app = Fastify({
     trustProxy: true,
+    bodyLimit: 1_048_576,
     logger: {
       level: config.LOG_LEVEL,
     },

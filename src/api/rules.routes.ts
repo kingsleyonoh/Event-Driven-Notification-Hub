@@ -3,6 +3,7 @@ import { eq, and } from 'drizzle-orm';
 import { notificationRules, templates } from '../db/schema.js';
 import { createRuleSchema, updateRuleSchema } from './schemas.js';
 import { ValidationError, NotFoundError, ConflictError } from '../lib/errors.js';
+import { assertUuid } from '../lib/validation.js';
 import type { Database } from '../db/client.js';
 
 interface RulesRoutesOptions {
@@ -82,6 +83,7 @@ export const rulesRoutes = fp<RulesRoutesOptions>(async (app, opts) => {
 
   // GET /api/rules/:id
   app.get<{ Params: { id: string } }>('/api/rules/:id', async (request) => {
+    assertUuid(request.params.id, 'rule id');
     const [rule] = await db
       .select()
       .from(notificationRules)
@@ -101,6 +103,7 @@ export const rulesRoutes = fp<RulesRoutesOptions>(async (app, opts) => {
 
   // PUT /api/rules/:id
   app.put<{ Params: { id: string } }>('/api/rules/:id', async (request) => {
+    assertUuid(request.params.id, 'rule id');
     const parsed = updateRuleSchema.safeParse(request.body);
     if (!parsed.success) {
       throw new ValidationError('Invalid rule data', parsed.error.issues.map((i) => i.message));
@@ -123,16 +126,25 @@ export const rulesRoutes = fp<RulesRoutesOptions>(async (app, opts) => {
     }
     updates.updatedAt = new Date();
 
-    const [rule] = await db
-      .update(notificationRules)
-      .set(updates)
-      .where(
-        and(
-          eq(notificationRules.id, request.params.id),
-          eq(notificationRules.tenantId, request.tenantId),
-        ),
-      )
-      .returning();
+    let rule;
+    try {
+      [rule] = await db
+        .update(notificationRules)
+        .set(updates)
+        .where(
+          and(
+            eq(notificationRules.id, request.params.id),
+            eq(notificationRules.tenantId, request.tenantId),
+          ),
+        )
+        .returning();
+    } catch (err: unknown) {
+      const cause = (err as { cause?: { code?: string } }).cause;
+      if (cause?.code === '23505') {
+        throw new ConflictError('A rule with this event_type, channel, and recipient already exists');
+      }
+      throw err;
+    }
 
     if (!rule) {
       throw new NotFoundError(`Rule ${request.params.id} not found`);
@@ -143,6 +155,7 @@ export const rulesRoutes = fp<RulesRoutesOptions>(async (app, opts) => {
 
   // DELETE /api/rules/:id
   app.delete<{ Params: { id: string } }>('/api/rules/:id', async (request, reply) => {
+    assertUuid(request.params.id, 'rule id');
     const [rule] = await db
       .delete(notificationRules)
       .where(

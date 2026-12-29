@@ -3,6 +3,7 @@ import { eq, and } from 'drizzle-orm';
 import { heartbeats } from '../db/schema.js';
 import { upsertHeartbeatSchema } from '../api/schemas.js';
 import { ValidationError, NotFoundError } from '../lib/errors.js';
+import { assertUuid } from '../lib/validation.js';
 import type { Database } from '../db/client.js';
 
 interface HeartbeatRoutesOptions {
@@ -56,6 +57,7 @@ export const heartbeatRoutes = fp<HeartbeatRoutesOptions>(async (app, opts) => {
 
   // DELETE /api/heartbeats/:id
   app.delete<{ Params: { id: string } }>('/api/heartbeats/:id', async (request, reply) => {
+    assertUuid(request.params.id, 'heartbeat id');
     const [hb] = await db
       .delete(heartbeats)
       .where(

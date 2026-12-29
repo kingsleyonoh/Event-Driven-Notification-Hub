@@ -6,6 +6,7 @@ import {
   listSuppressionsQuerySchema,
 } from './schemas.js';
 import { ValidationError, NotFoundError } from '../lib/errors.js';
+import { assertUuid, isUuid } from '../lib/validation.js';
 import type { Database } from '../db/client.js';
 
 interface SuppressionsRoutesOptions {
@@ -35,7 +36,9 @@ function decodeCursor(cursor: string): CursorShape | null {
     const parsed = JSON.parse(json) as CursorShape;
     if (
       typeof parsed.createdAtText !== 'string' ||
-      typeof parsed.id !== 'string'
+      typeof parsed.id !== 'string' ||
+      !isUuid(parsed.id) ||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?$/.test(parsed.createdAtText)
     ) {
       return null;
     }
@@ -98,6 +101,7 @@ export const suppressionsRoutes = fp<SuppressionsRoutesOptions>(async (app, opts
   app.delete<{ Params: { id: string } }>(
     '/api/suppressions/:id',
     async (request, reply) => {
+      assertUuid(request.params.id, 'suppression id');
       const deleted = await db
         .delete(tenantSuppressions)
         .where(

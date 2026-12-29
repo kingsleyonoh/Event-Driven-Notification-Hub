@@ -33,7 +33,11 @@ export const notificationsRoutes = fp<NotificationsRoutesOptions>(async (app, op
       conditions.push(lt(notifications.createdAt, new Date(created_before)));
     }
     if (cursor) {
-      conditions.push(lt(notifications.createdAt, new Date(cursor)));
+      const cursorDate = new Date(cursor);
+      if (Number.isNaN(cursorDate.getTime())) {
+        throw new ValidationError('Invalid cursor parameter', ['cursor must be a valid ISO timestamp']);
+      }
+      conditions.push(lt(notifications.createdAt, cursorDate));
     }
 
     const rows = await db

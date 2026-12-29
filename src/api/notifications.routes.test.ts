@@ -190,6 +190,16 @@ describe('Notifications API — GET /api/notifications', () => {
     expect(overlap.length).toBe(0);
   });
 
+  it('returns 400 on malformed cursor instead of 500', async () => {
+    const app = await buildTestApp();
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/notifications?cursor=not-a-date',
+      headers: headers(),
+    });
+    expect(res.statusCode).toBe(400);
+  });
+
   it('respects limit with max 100', async () => {
     const app = await buildTestApp();
     const res = await app.inject({

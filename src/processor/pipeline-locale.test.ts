@@ -234,4 +234,85 @@ describe('processNotification — locale resolution (Phase 7 H9)', () => {
 
     vi.restoreAllMocks();
   });
+
+  it('normalizes BCP-47 locale case and falls back to base language before en', async () => {
+    const baseName = `bcp47-${Date.now()}`;
+    const enTmpl = await createTestTemplate(db, tenantA.id, {
+      name: baseName,
+      channel: 'email',
+      locale: 'en',
+      subject: 'English {{name}}',
+      body: 'Hello {{name}}.',
+    });
+    await createTestTemplate(db, tenantA.id, {
+      name: baseName,
+      channel: 'email',
+      locale: 'de',
+      subject: 'Deutsch {{name}}',
+      body: 'Hallo {{name}}.',
+    });
+    const rule = await createTestRule(db, tenantA.id, enTmpl.id, {
+      eventType: `order.bcp47.${baseName}`,
+      channel: 'email',
+      recipientType: 'static',
+      recipientValue: 'at@example.com',
+    });
+
+    const event = makeEvent(tenantA.id, {
+      event_type: rule.eventType,
+      payload: { name: 'Lukas', locale: 'de-AT' },
+    });
+
+    await processNotification(db, event, rule, 'at@example.com', {
+      dedupWindowMinutes: 60,
+      digestSchedule: 'daily',
+    });
+
+    const [notif] = await db
+      .select()
+      .from(notifications)
+      .where(eq(notifications.eventId, event.event_id));
+    expect(notif.subject).toBe('Deutsch Lukas');
+  });
+
+  it('scopes locale sibling lookup by rule channel so telegram templates never match email rules', async () => {
+    const baseName = `channel-iso-${Date.now()}`;
+    const enEmailTmpl = await createTestTemplate(db, tenantA.id, {
+      name: baseName,
+      channel: 'email',
+      locale: 'en',
+      subject: 'Email EN {{name}}',
+      body: 'Email body {{name}}',
+    });
+    await createTestTemplate(db, tenantA.id, {
+      name: baseName,
+      channel: 'telegram',
+      locale: 'fr',
+      subject: 'TELEGRAM-WRONG-CHANNEL',
+      body: 'TELEGRAM-WRONG-CHANNEL',
+    });
+    const rule = await createTestRule(db, tenantA.id, enEmailTmpl.id, {
+      eventType: `order.chan.${baseName}`,
+      channel: 'email',
+      recipientType: 'static',
+      recipientValue: 'chan@example.com',
+    });
+
+    const event = makeEvent(tenantA.id, {
+      event_type: rule.eventType,
+      payload: { name: 'Marie', locale: 'FR' },
+    });
+
+    await processNotification(db, event, rule, 'chan@example.com', {
+      dedupWindowMinutes: 60,
+      digestSchedule: 'daily',
+    });
+
+    const [notif] = await db
+      .select()
+      .from(notifications)
+      .where(eq(notifications.eventId, event.event_id));
+    expect(notif.subject).toBe('Email EN Marie');
+    expect(notif.bodyPreview).not.toContain('TELEGRAM-WRONG-CHANNEL');
+  });
 });

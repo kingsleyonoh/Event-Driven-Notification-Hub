@@ -7,9 +7,37 @@ import {
   type DeliveryCallbackEvent,
 } from '../channels/delivery-callback.js';
 import { createLogger } from '../lib/logger.js';
+import { isUuid } from '../lib/validation.js';
 import type { Database } from '../db/client.js';
 
 const logger = createLogger('webhooks');
+
+// Matches verifyResendSignature's 5-minute timestamp skew window.
+const REPLAY_TTL_MS = 5 * 60 * 1000;
+const MAX_REPLAY_CACHE_ENTRIES = 5_000;
+
+function recordSvixId(cache: Map<string, number>, svixId: string, nowMs: number): boolean {
+  // Evict expired entries lazily from the front (insertion order matches expiry).
+  for (const [id, seenAt] of cache) {
+    if (nowMs - seenAt > REPLAY_TTL_MS) {
+      cache.delete(id);
+    } else {
+      break;
+    }
+  }
+
+  const existing = cache.get(svixId);
+  if (existing !== undefined && nowMs - existing <= REPLAY_TTL_MS) {
+    return false; // Duplicate within replay window
+  }
+
+  if (cache.size >= MAX_REPLAY_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(svixId, nowMs);
+  return true;
+}
 
 interface WebhookRoutesOptions {
   db: Database;
@@ -43,6 +71,7 @@ interface ResendWebhookPayload {
  */
 export const webhookRoutes: FastifyPluginAsync<WebhookRoutesOptions> = async (app, opts) => {
   const { db, webhookSecret } = opts;
+  const seenSvixIds = new Map<string, number>();
 
   // CRITICAL — this plugin is registered WITHOUT `fastify-plugin` (`fp`)
   // wrapping. That was a Phase 7.6 regression fix (smoke-test 2026-04-26):
@@ -104,6 +133,12 @@ export const webhookRoutes: FastifyPluginAsync<WebhookRoutesOptions> = async (ap
       return reply.status(401).send({ error: { code: 'UNAUTHORIZED', message: 'invalid signature', details: [] } });
     }
 
+    const svixId = headers['svix-id'];
+    if (svixId && !recordSvixId(seenSvixIds, svixId, Date.now())) {
+      logger.info({ svixId }, 'duplicate Resend webhook ignored within replay window');
+      return reply.status(200).send({ received: true, duplicate: true });
+    }
+
     const eventType = body.type;
     const data = body.data ?? {};
     const resendEmailId = typeof data.email_id === 'string' ? data.email_id : null;
@@ -116,7 +151,15 @@ export const webhookRoutes: FastifyPluginAsync<WebhookRoutesOptions> = async (ap
 
     // Correlate back to our notification via custom headers we set at send time.
     const customHeaders = normalizeHeaders(data.headers);
-    const notificationId = customHeaders['x-hub-notification-id'] ?? null;
+    const rawNotificationId = customHeaders['x-hub-notification-id'] ?? null;
+    const notificationId =
+      rawNotificationId && isUuid(rawNotificationId) ? rawNotificationId : null;
+    if (rawNotificationId && !notificationId) {
+      logger.warn(
+        { resendEmailId, eventType, rawNotificationId },
+        'Resend webhook carried non-UUID X-Hub-Notification-ID — clearing correlation id',
+      );
+    }
     const tenantId = customHeaders['x-hub-tenant-id'] ?? null;
 
     // If we have a tenant-id from the headers, use it. Otherwise we cannot
@@ -127,14 +170,27 @@ export const webhookRoutes: FastifyPluginAsync<WebhookRoutesOptions> = async (ap
       return reply.status(200).send({ received: true, ignored: true });
     }
 
-    // INSERT the audit row.
-    await db.insert(emailDeliveryEvents).values({
-      tenantId,
-      notificationId,
-      resendEmailId,
-      eventType,
-      rawPayload: body as unknown as Record<string, unknown>,
-    });
+    // INSERT the audit row. Unknown tenantId or deleted notificationId FK errors
+    // return 200 ignored so Resend does not retry endlessly on stale headers.
+    try {
+      await db.insert(emailDeliveryEvents).values({
+        tenantId,
+        notificationId,
+        resendEmailId,
+        eventType,
+        rawPayload: body as unknown as Record<string, unknown>,
+      });
+    } catch (err: unknown) {
+      const cause = (err as { cause?: { code?: string } }).cause;
+      if (cause?.code === '23503') {
+        logger.warn(
+          { tenantId, notificationId, resendEmailId, eventType },
+          'Resend webhook referenced unknown tenant or notification FK — ignoring',
+        );
+        return reply.status(200).send({ received: true, ignored: true });
+      }
+      throw err;
+    }
 
     // UPDATE the notification row's status / delivered_at / bounce_type.
     if (notificationId) {

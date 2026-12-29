@@ -22,6 +22,12 @@ describe('canonicalJson', () => {
     const out = canonicalJson({ list: [3, 2, 1], n: null, b: true, s: 'hi' });
     expect(out).toBe('{"b":true,"list":[3,2,1],"n":null,"s":"hi"}');
   });
+
+  it('omits undefined object keys and serializes undefined array items as null', () => {
+    const out = canonicalJson({ b: 2, skip: undefined, a: 1, list: [1, undefined, 3] });
+    expect(out).toBe('{"a":1,"b":2,"list":[1,null,3]}');
+    expect(() => JSON.parse(out)).not.toThrow();
+  });
 });
 
 describe('signOutboundPayload', () => {

@@ -333,4 +333,25 @@ describe('Suppressions API — GET /api/suppressions', () => {
     const ids2 = body2.data.map((r: { id: string }) => r.id);
     expect(ids1.filter((id: string) => ids2.includes(id)).length).toBe(0);
   });
+
+  it('returns 400 on invalid UUID param or malformed cursor payload', async () => {
+    const app = await buildTestApp();
+    const badId = await app.inject({
+      method: 'DELETE',
+      url: '/api/suppressions/not-a-uuid',
+      headers: headers(),
+    });
+    expect(badId.statusCode).toBe(400);
+
+    const badCursor = Buffer.from(
+      JSON.stringify({ createdAtText: 'not-a-timestamp', id: 'not-a-uuid' }),
+      'utf8',
+    ).toString('base64url');
+    const badCursorRes = await app.inject({
+      method: 'GET',
+      url: `/api/suppressions?cursor=${badCursor}`,
+      headers: headers(),
+    });
+    expect(badCursorRes.statusCode).toBe(400);
+  });
 });

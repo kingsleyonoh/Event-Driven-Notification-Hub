@@ -276,4 +276,18 @@ describe('Rules CRUD API', () => {
       await cleanupTestData(db, otherTenant.id);
     }
   });
+
+  it('GET / PUT / DELETE /api/rules/:id — returns 400 for invalid UUID instead of 500', async () => {
+    const app = await buildTestApp();
+    for (const method of ['GET', 'PUT', 'DELETE'] as const) {
+      const response = await app.inject({
+        method,
+        url: '/api/rules/not-a-uuid',
+        headers: headers(),
+        ...(method === 'PUT' ? { payload: { enabled: false } } : {}),
+      });
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error.code).toBe('VALIDATION_ERROR');
+    }
+  });
 });

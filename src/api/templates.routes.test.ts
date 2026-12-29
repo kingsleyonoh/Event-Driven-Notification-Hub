@@ -258,4 +258,24 @@ describe('Templates CRUD API', () => {
 
     expect(response.statusCode).toBe(404);
   });
+
+  it('GET / PUT / DELETE / POST preview — returns 400 for invalid UUID instead of 500', async () => {
+    const app = await buildTestApp();
+    const cases: Array<{ method: 'GET' | 'PUT' | 'DELETE' | 'POST'; url: string; payload?: object }> = [
+      { method: 'GET', url: '/api/templates/not-a-uuid' },
+      { method: 'PUT', url: '/api/templates/not-a-uuid', payload: { body: 'hi' } },
+      { method: 'DELETE', url: '/api/templates/not-a-uuid' },
+      { method: 'POST', url: '/api/templates/not-a-uuid/preview', payload: { payload: {} } },
+    ];
+    for (const c of cases) {
+      const res = await app.inject({
+        method: c.method,
+        url: c.url,
+        headers: headers(),
+        ...(c.payload ? { payload: c.payload } : {}),
+      });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error.code).toBe('VALIDATION_ERROR');
+    }
+  });
 });

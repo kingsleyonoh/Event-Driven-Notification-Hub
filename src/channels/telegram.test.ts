@@ -93,7 +93,22 @@ describe('sendTelegram', () => {
           text: 'Just the body',
           parse_mode: 'Markdown',
         }),
+        signal: expect.any(AbortSignal),
       }),
     );
+  });
+
+  it('redacts bot token if an error message includes the Telegram request URL', async () => {
+    globalThis.fetch = vi.fn().mockRejectedValue(
+      new Error(`request failed for https://api.telegram.org/bot${config.botToken}/sendMessage`),
+    );
+
+    const { sendTelegram } = await import('./telegram.js');
+
+    const result = await sendTelegram(chatId, 'Alert', 'body', config);
+
+    expect(result.success).toBe(false);
+    expect(result.error).not.toContain(config.botToken);
+    expect(result.error).toContain('/bot***/sendMessage');
   });
 });
