@@ -149,6 +149,54 @@ describe('pollTelegramUpdates', () => {
     // Should not throw — all malformed updates gracefully skipped
     await expect(pollTelegramUpdates(db, botStates)).resolves.toBeUndefined();
   });
+
+  it('passes an AbortSignal timeout and refreshes rotated bot tokens', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({ ok: true, result: [] }),
+    });
+
+    const { pollTelegramUpdates } = await import('./telegram-bot.js');
+    const botStates = new Map([
+      [tenant.id, { tenantId: tenant.id, botToken: 'stale:OLD-TOKEN', offset: 42 }],
+    ]);
+
+    await pollTelegramUpdates(db, botStates);
+
+    expect(botStates.get(tenant.id)?.botToken).toBe('bot123:TEST-TOKEN');
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      expect.stringContaining('/botbot123:TEST-TOKEN/getUpdates?offset=42'),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+  });
+
+  it('handles non-2xx responses and thrown errors without throwing or leaking token', async () => {
+    const cancel = vi.fn().mockResolvedValue(undefined);
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 502,
+      body: { cancel },
+    });
+
+    const { pollTelegramUpdates } = await import('./telegram-bot.js');
+    await expect(pollTelegramUpdates(db, new Map())).resolves.toBeUndefined();
+    expect(cancel).toHaveBeenCalled();
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      expect.stringContaining('/botbot123:TEST-TOKEN/getUpdates'),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+
+    globalThis.fetch = vi.fn().mockRejectedValue(
+      new Error('fetch failed: https://api.telegram.org/botbot123:TEST-TOKEN/getUpdates'),
+    );
+    await expect(pollTelegramUpdates(db, new Map())).resolves.toBeUndefined();
+
+    // Also covers bare literal botToken and bot<digits>:<token> without a leading slash.
+    globalThis.fetch = vi.fn().mockRejectedValue(
+      new Error('auth failed token=bot123:TEST-TOKEN other=bot987654:OTHER_TOKEN-1'),
+    );
+    await expect(pollTelegramUpdates(db, new Map())).resolves.toBeUndefined();
+  });
 });
 
 describe('createTelegramBotWorker', () => {

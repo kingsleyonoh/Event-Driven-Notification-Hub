@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import Fastify from 'fastify';
 import crypto from 'node:crypto';
 import { eq } from 'drizzle-orm';
@@ -168,6 +168,192 @@ describe('POST /api/webhooks/resend — signature gating', () => {
     expect(updated.status).toBe('failed');
     expect(updated.bounceType).toBe('hard_bounce');
     expect(updated.errorMessage).toContain('bounce');
+  });
+
+  it('deduplicates replayed svix-id within the replay window', async () => {
+    const tenant = await createTestTenant(db, { id: `t-replay-${crypto.randomBytes(3).toString('hex')}` });
+    createdTenantIds.push(tenant.id);
+
+    const payload = {
+      type: 'email.delivered',
+      created_at: new Date().toISOString(),
+      data: {
+        email_id: 'resend_msg_replay',
+        headers: {
+          'X-Hub-Tenant-ID': tenant.id,
+        },
+      },
+    };
+    const rawBody = JSON.stringify(payload);
+    const svixId = `msg_replay_${crypto.randomBytes(3).toString('hex')}`;
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const signature = signSvix(rawBody, svixId, timestamp, WEBHOOK_SECRET);
+    const reqHeaders = {
+      'content-type': 'application/json',
+      'svix-id': svixId,
+      'svix-timestamp': timestamp,
+      'svix-signature': signature,
+    };
+
+    const app = await buildTestApp();
+    const first = await app.inject({ method: 'POST', url: '/api/webhooks/resend', headers: reqHeaders, payload: rawBody });
+    const second = await app.inject({ method: 'POST', url: '/api/webhooks/resend', headers: reqHeaders, payload: rawBody });
+
+    expect(first.statusCode).toBe(200);
+    expect(first.json()).toEqual({ received: true });
+    expect(second.statusCode).toBe(200);
+    expect(second.json()).toEqual({ received: true, duplicate: true });
+
+    const events = await db
+      .select()
+      .from(emailDeliveryEvents)
+      .where(eq(emailDeliveryEvents.tenantId, tenant.id));
+    expect(events).toHaveLength(1);
+  });
+
+  it('evicts svix-id on transient error so Resend retry with same svix-id succeeds', async () => {
+    const tenant = await createTestTenant(db, { id: `t-retry-${crypto.randomBytes(3).toString('hex')}` });
+    createdTenantIds.push(tenant.id);
+
+    const payload = {
+      type: 'email.delivered',
+      created_at: new Date().toISOString(),
+      data: {
+        email_id: 'resend_msg_retry',
+        headers: {
+          'X-Hub-Tenant-ID': tenant.id,
+        },
+      },
+    };
+    const rawBody = JSON.stringify(payload);
+    const svixId = `msg_retry_${crypto.randomBytes(3).toString('hex')}`;
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const signature = signSvix(rawBody, svixId, timestamp, WEBHOOK_SECRET);
+    const reqHeaders = {
+      'content-type': 'application/json',
+      'svix-id': svixId,
+      'svix-timestamp': timestamp,
+      'svix-signature': signature,
+    };
+
+    const app = await buildTestApp();
+    const insertSpy = vi
+      .spyOn(db, 'insert')
+      .mockImplementationOnce(() => {
+        throw new Error('transient db outage');
+      });
+
+    try {
+      const first = await app.inject({
+        method: 'POST',
+        url: '/api/webhooks/resend',
+        headers: reqHeaders,
+        payload: rawBody,
+      });
+      expect(first.statusCode).toBe(500);
+
+      const second = await app.inject({
+        method: 'POST',
+        url: '/api/webhooks/resend',
+        headers: reqHeaders,
+        payload: rawBody,
+      });
+      expect(second.statusCode).toBe(200);
+      expect(second.json()).toEqual({ received: true });
+
+      const third = await app.inject({
+        method: 'POST',
+        url: '/api/webhooks/resend',
+        headers: reqHeaders,
+        payload: rawBody,
+      });
+      expect(third.statusCode).toBe(200);
+      expect(third.json()).toEqual({ received: true, duplicate: true });
+    } finally {
+      insertSpy.mockRestore();
+    }
+
+    const events = await db
+      .select()
+      .from(emailDeliveryEvents)
+      .where(eq(emailDeliveryEvents.tenantId, tenant.id));
+    expect(events).toHaveLength(1);
+    expect(events[0].resendEmailId).toBe('resend_msg_retry');
+  });
+
+  it('clears malformed non-UUID X-Hub-Notification-ID instead of returning 500', async () => {
+    const tenant = await createTestTenant(db, { id: `t-baduuid-${crypto.randomBytes(3).toString('hex')}` });
+    createdTenantIds.push(tenant.id);
+
+    const payload = {
+      type: 'email.delivered',
+      data: {
+        email_id: 'resend_msg_baduuid',
+        headers: {
+          'X-Hub-Notification-ID': 'not-a-uuid',
+          'X-Hub-Tenant-ID': tenant.id,
+        },
+      },
+    };
+    const rawBody = JSON.stringify(payload);
+    const svixId = `msg_baduuid_${crypto.randomBytes(3).toString('hex')}`;
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const signature = signSvix(rawBody, svixId, timestamp, WEBHOOK_SECRET);
+
+    const app = await buildTestApp();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/webhooks/resend',
+      headers: {
+        'content-type': 'application/json',
+        'svix-id': svixId,
+        'svix-timestamp': timestamp,
+        'svix-signature': signature,
+      },
+      payload: rawBody,
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ received: true });
+
+    const events = await db
+      .select()
+      .from(emailDeliveryEvents)
+      .where(eq(emailDeliveryEvents.tenantId, tenant.id));
+    expect(events).toHaveLength(1);
+    expect(events[0].notificationId).toBeNull();
+  });
+
+  it('ignores unknown tenant FK (23503) with 200 instead of returning 500', async () => {
+    const payload = {
+      type: 'email.delivered',
+      data: {
+        email_id: 'resend_msg_unk_tenant',
+        headers: {
+          'X-Hub-Tenant-ID': 'nonexistent-tenant-id-xyz',
+        },
+      },
+    };
+    const rawBody = JSON.stringify(payload);
+    const svixId = `msg_unk_${crypto.randomBytes(3).toString('hex')}`;
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const signature = signSvix(rawBody, svixId, timestamp, WEBHOOK_SECRET);
+
+    const app = await buildTestApp();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/webhooks/resend',
+      headers: {
+        'content-type': 'application/json',
+        'svix-id': svixId,
+        'svix-timestamp': timestamp,
+        'svix-signature': signature,
+      },
+      payload: rawBody,
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ received: true, ignored: true });
   });
 });
 

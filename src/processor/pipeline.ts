@@ -1,4 +1,4 @@
-import { eq, and } from 'drizzle-orm';
+import { eq, and, sql } from 'drizzle-orm';
 import { notifications, digestQueue, templates } from '../db/schema.js';
 import { resolveDeliveryAddress, checkOptOut, isWithinQuietHours } from './preferences.js';
 import { isSuppressed } from './suppression.js';
@@ -142,12 +142,17 @@ export async function processNotification(
   // 6. Resolve template — Phase 7 H9 locale-aware lookup.
   // The rule pins a template by id (the canonical 'en' variant authored against
   // the rule). At dispatch time we pivot from rule.templateId → that template's
-  // NAME → search all (tenantId, name, locale) variants for a match, falling
-  // back to 'en'. On second miss, mark notification failed with a clear message.
-  const requestedLocale =
-    typeof payload?.locale === 'string' && payload.locale.length > 0
-      ? (payload.locale as string)
+  // NAME (+ CHANNEL after migration 0013) → search (tenantId, name, channel,
+  // locale) case-insensitively with BCP-47 base-language fallback (e.g.
+  // 'de-AT' → 'de-at' → 'de' → 'en'). On miss, mark notification failed.
+  const rawLocale =
+    typeof payload?.locale === 'string' && payload.locale.trim().length > 0
+      ? (payload.locale as string).trim()
       : 'en';
+  const requestedLocale = rawLocale.replace(/_/g, '-').toLowerCase();
+  const baseLocale = requestedLocale.includes('-')
+    ? requestedLocale.split('-')[0]
+    : null;
 
   const [ruleTmpl] = await db
     .select()
@@ -164,27 +169,44 @@ export async function processNotification(
   }
 
   let tmpl = ruleTmpl;
-  if (ruleTmpl.locale !== requestedLocale) {
-    // Try the requested locale.
-    const [localeMatch] = await db
-      .select()
-      .from(templates)
-      .where(
-        and(
-          eq(templates.tenantId, tenantId),
-          eq(templates.name, ruleTmpl.name),
-          eq(templates.locale, requestedLocale),
-        ),
-      )
-      .limit(1);
+  const ruleLocale = ruleTmpl.locale.toLowerCase();
+  if (ruleLocale !== requestedLocale) {
+    const candidates: string[] = [requestedLocale];
+    if (baseLocale && baseLocale !== requestedLocale) {
+      candidates.push(baseLocale);
+    }
 
-    if (localeMatch) {
-      tmpl = localeMatch;
-    } else if (ruleTmpl.locale === 'en') {
+    let matched: typeof ruleTmpl | undefined;
+    for (const candidate of candidates) {
+      if (ruleLocale === candidate) {
+        matched = ruleTmpl;
+        break;
+      }
+      const [localeMatch] = await db
+        .select()
+        .from(templates)
+        .where(
+          and(
+            eq(templates.tenantId, tenantId),
+            eq(templates.name, ruleTmpl.name),
+            eq(templates.channel, rule.channel),
+            sql`lower(${templates.locale}) = ${candidate}`,
+          ),
+        )
+        .limit(1);
+      if (localeMatch) {
+        matched = localeMatch;
+        break;
+      }
+    }
+
+    if (matched) {
+      tmpl = matched;
+    } else if (ruleLocale === 'en') {
       // Fallback already loaded — the rule's template IS the en variant.
       tmpl = ruleTmpl;
     } else {
-      // Try (tenant, name, 'en') as final fallback.
+      // Try (tenant, name, channel, 'en') as final fallback.
       const [enFallback] = await db
         .select()
         .from(templates)
@@ -192,7 +214,8 @@ export async function processNotification(
           and(
             eq(templates.tenantId, tenantId),
             eq(templates.name, ruleTmpl.name),
-            eq(templates.locale, 'en'),
+            eq(templates.channel, rule.channel),
+            sql`lower(${templates.locale}) = 'en'`,
           ),
         )
         .limit(1);
@@ -203,10 +226,10 @@ export async function processNotification(
         await insertNotification(db, {
           tenantId, ruleId: rule.id, eventType, eventId, recipient,
           channel: rule.channel, status: 'failed',
-          errorMessage: `Template "${ruleTmpl.name}" not found for locale "${requestedLocale}" (no en fallback)`,
+          errorMessage: `Template "${ruleTmpl.name}" not found for locale "${rawLocale}" (no en fallback)`,
         });
         logger.warn(
-          { eventId, recipient, templateName: ruleTmpl.name, locale: requestedLocale },
+          { eventId, recipient, templateName: ruleTmpl.name, locale: rawLocale },
           'template locale lookup failed — no en fallback exists',
         );
         return;

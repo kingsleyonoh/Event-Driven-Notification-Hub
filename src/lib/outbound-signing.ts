@@ -33,13 +33,24 @@ export function canonicalJson(value: unknown): string {
     return JSON.stringify(value);
   }
   if (Array.isArray(value)) {
-    return '[' + value.map((item) => canonicalJson(item)).join(',') + ']';
+    return (
+      '[' +
+      value
+        .map((item) => (item === undefined || typeof item === 'function' || typeof item === 'symbol' ? 'null' : canonicalJson(item)))
+        .join(',') +
+      ']'
+    );
   }
-  const keys = Object.keys(value as Record<string, unknown>).sort();
-  const parts = keys.map((k) => {
-    const v = (value as Record<string, unknown>)[k];
-    return JSON.stringify(k) + ':' + canonicalJson(v);
-  });
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  const parts: string[] = [];
+  for (const k of keys) {
+    const v = record[k];
+    if (v === undefined || typeof v === 'function' || typeof v === 'symbol') {
+      continue;
+    }
+    parts.push(JSON.stringify(k) + ':' + canonicalJson(v));
+  }
   return '{' + parts.join(',') + '}';
 }
 

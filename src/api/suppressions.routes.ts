@@ -6,6 +6,7 @@ import {
   listSuppressionsQuerySchema,
 } from './schemas.js';
 import { ValidationError, NotFoundError } from '../lib/errors.js';
+import { assertUuid, isUuid } from '../lib/validation.js';
 import type { Database } from '../db/client.js';
 
 interface SuppressionsRoutesOptions {
@@ -35,7 +36,36 @@ function decodeCursor(cursor: string): CursorShape | null {
     const parsed = JSON.parse(json) as CursorShape;
     if (
       typeof parsed.createdAtText !== 'string' ||
-      typeof parsed.id !== 'string'
+      typeof parsed.id !== 'string' ||
+      !isUuid(parsed.id)
+    ) {
+      return null;
+    }
+    const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,6})?$/.exec(
+      parsed.createdAtText,
+    );
+    if (!match) return null;
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const hour = Number(match[4]);
+    const minute = Number(match[5]);
+    const second = Number(match[6]);
+    if (
+      month < 1 || month > 12 ||
+      day < 1 || day > 31 ||
+      hour > 23 || minute > 59 || second > 59
+    ) {
+      return null;
+    }
+    const dt = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+    if (
+      dt.getUTCFullYear() !== year ||
+      dt.getUTCMonth() !== month - 1 ||
+      dt.getUTCDate() !== day ||
+      dt.getUTCHours() !== hour ||
+      dt.getUTCMinutes() !== minute ||
+      dt.getUTCSeconds() !== second
     ) {
       return null;
     }
@@ -98,6 +128,7 @@ export const suppressionsRoutes = fp<SuppressionsRoutesOptions>(async (app, opts
   app.delete<{ Params: { id: string } }>(
     '/api/suppressions/:id',
     async (request, reply) => {
+      assertUuid(request.params.id, 'suppression id');
       const deleted = await db
         .delete(tenantSuppressions)
         .where(

@@ -333,4 +333,42 @@ describe('Suppressions API — GET /api/suppressions', () => {
     const ids2 = body2.data.map((r: { id: string }) => r.id);
     expect(ids1.filter((id: string) => ids2.includes(id)).length).toBe(0);
   });
+
+  it('returns 400 on invalid UUID param or malformed cursor payload', async () => {
+    const app = await buildTestApp();
+    const badId = await app.inject({
+      method: 'DELETE',
+      url: '/api/suppressions/not-a-uuid',
+      headers: headers(),
+    });
+    expect(badId.statusCode).toBe(400);
+
+    const badCursor = Buffer.from(
+      JSON.stringify({ createdAtText: 'not-a-timestamp', id: 'not-a-uuid' }),
+      'utf8',
+    ).toString('base64url');
+    const badCursorRes = await app.inject({
+      method: 'GET',
+      url: `/api/suppressions?cursor=${badCursor}`,
+      headers: headers(),
+    });
+    expect(badCursorRes.statusCode).toBe(400);
+
+    for (const invalidDate of ['2026-99-99T99:99:99', '2026-02-30T12:00:00']) {
+      const outOfRangeCursor = Buffer.from(
+        JSON.stringify({
+          createdAtText: invalidDate,
+          id: '00000000-0000-0000-0000-000000000001',
+        }),
+        'utf8',
+      ).toString('base64url');
+      const res = await app.inject({
+        method: 'GET',
+        url: `/api/suppressions?cursor=${outOfRangeCursor}`,
+        headers: headers(),
+      });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error.code).toBe('VALIDATION_ERROR');
+    }
+  });
 });

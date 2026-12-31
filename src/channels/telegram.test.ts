@@ -93,7 +93,42 @@ describe('sendTelegram', () => {
           text: 'Just the body',
           parse_mode: 'Markdown',
         }),
+        signal: expect.any(AbortSignal),
       }),
     );
+  });
+
+  it('redacts bot token if an error message includes the Telegram request URL', async () => {
+    globalThis.fetch = vi.fn().mockRejectedValue(
+      new Error(`request failed for https://api.telegram.org/bot${config.botToken}/sendMessage`),
+    );
+
+    const { sendTelegram } = await import('./telegram.js');
+
+    const result = await sendTelegram(chatId, 'Alert', 'body', config);
+
+    expect(result.success).toBe(false);
+    expect(result.error).not.toContain(config.botToken);
+    expect(result.error).toContain('/bot***/sendMessage');
+  });
+
+  it('redacts literal botToken and bare bot<digits>:<token> patterns without leading slash', async () => {
+    const rawTokenConfig: TelegramConfig = {
+      botToken: '123456789:SECRET-RAW-TOKEN_abc',
+      botUsername: 'test_bot',
+    };
+    globalThis.fetch = vi.fn().mockRejectedValue(
+      new Error(`auth failed token=${rawTokenConfig.botToken} other=bot987654:OTHER_TOKEN-1`),
+    );
+
+    const { sendTelegram } = await import('./telegram.js');
+
+    const result = await sendTelegram(chatId, 'Alert', 'body', rawTokenConfig);
+
+    expect(result.success).toBe(false);
+    expect(result.error).not.toContain(rawTokenConfig.botToken);
+    expect(result.error).not.toContain('987654:OTHER_TOKEN-1');
+    expect(result.error).toContain('token=***');
+    expect(result.error).toContain('other=bot***');
   });
 });

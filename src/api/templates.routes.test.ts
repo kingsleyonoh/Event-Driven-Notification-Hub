@@ -182,6 +182,30 @@ describe('Templates CRUD API', () => {
     expect(response.statusCode).toBe(404);
   });
 
+  it('PUT /api/templates/:id — returns 409 CONFLICT when updating to duplicate (name, locale, channel)', async () => {
+    await createTestTemplate(db, tenant.id, {
+      name: 'dup-put-tmpl-a',
+      channel: 'email',
+      locale: 'en',
+    });
+    const tmplB = await createTestTemplate(db, tenant.id, {
+      name: 'dup-put-tmpl-b',
+      channel: 'email',
+      locale: 'en',
+    });
+
+    const app = await buildTestApp();
+    const response = await app.inject({
+      method: 'PUT',
+      url: `/api/templates/${tmplB.id}`,
+      headers: headers(),
+      payload: { name: 'dup-put-tmpl-a' },
+    });
+
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error.code).toBe('CONFLICT');
+  });
+
   it('DELETE /api/templates/:id — deletes a template', async () => {
     // Create a disposable template
     const app = await buildTestApp();
@@ -257,5 +281,25 @@ describe('Templates CRUD API', () => {
     });
 
     expect(response.statusCode).toBe(404);
+  });
+
+  it('GET / PUT / DELETE / POST preview — returns 400 for invalid UUID instead of 500', async () => {
+    const app = await buildTestApp();
+    const cases: Array<{ method: 'GET' | 'PUT' | 'DELETE' | 'POST'; url: string; payload?: object }> = [
+      { method: 'GET', url: '/api/templates/not-a-uuid' },
+      { method: 'PUT', url: '/api/templates/not-a-uuid', payload: { body: 'hi' } },
+      { method: 'DELETE', url: '/api/templates/not-a-uuid' },
+      { method: 'POST', url: '/api/templates/not-a-uuid/preview', payload: { payload: {} } },
+    ];
+    for (const c of cases) {
+      const res = await app.inject({
+        method: c.method,
+        url: c.url,
+        headers: headers(),
+        ...(c.payload ? { payload: c.payload } : {}),
+      });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error.code).toBe('VALIDATION_ERROR');
+    }
   });
 });

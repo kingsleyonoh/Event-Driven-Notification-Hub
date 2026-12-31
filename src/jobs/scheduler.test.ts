@@ -3,10 +3,11 @@ import { createJobScheduler } from './scheduler.js';
 
 describe('createJobScheduler', () => {
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
-  it('starts all registered jobs with correct intervals', () => {
+  it('starts all registered jobs with correct intervals', async () => {
     vi.useFakeTimers();
     const job1 = vi.fn().mockResolvedValue(undefined);
     const job2 = vi.fn().mockResolvedValue(undefined);
@@ -18,13 +19,12 @@ describe('createJobScheduler', () => {
 
     scheduler.start();
 
-    vi.advanceTimersByTime(2000);
+    await vi.advanceTimersByTimeAsync(2000);
 
     expect(job1).toHaveBeenCalledTimes(2);
     expect(job2).toHaveBeenCalledTimes(1);
 
     scheduler.stop();
-    vi.useRealTimers();
   });
 
   it('stop clears all intervals', () => {
@@ -62,6 +62,34 @@ describe('createJobScheduler', () => {
 
     expect(failingJob).toHaveBeenCalledTimes(1);
     // Should not throw — scheduler catches errors
+
+    scheduler.stop();
+    vi.useRealTimers();
+  });
+
+  it('skips overlapping ticks while a previous run is still in flight', async () => {
+    vi.useFakeTimers();
+    let resolveRun: (() => void) | undefined;
+    const slowJob = vi.fn().mockImplementation(
+      () => new Promise<void>((resolve) => { resolveRun = resolve; }),
+    );
+
+    const scheduler = createJobScheduler([
+      { name: 'slow-job', fn: slowJob, intervalMs: 1000 },
+    ]);
+
+    scheduler.start();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(slowJob).toHaveBeenCalledTimes(1);
+
+    // Next two ticks fire while first run is still pending — both must be skipped
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(slowJob).toHaveBeenCalledTimes(1);
+
+    // Complete first run, then next tick must execute normally
+    resolveRun?.();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(slowJob).toHaveBeenCalledTimes(2);
 
     scheduler.stop();
     vi.useRealTimers();

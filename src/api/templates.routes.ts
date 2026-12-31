@@ -1,8 +1,9 @@
 import fp from 'fastify-plugin';
-import { eq, and } from 'drizzle-orm';
+import { eq, and, sql } from 'drizzle-orm';
 import { templates } from '../db/schema.js';
 import { createTemplateSchema, updateTemplateSchema, previewTemplateSchema, listTemplatesQuerySchema } from './schemas.js';
 import { ValidationError, NotFoundError, ConflictError } from '../lib/errors.js';
+import { assertUuid, getPgErrorCode } from '../lib/validation.js';
 import { renderSubjectAndBody } from '../templates/renderer.js';
 import type { Database } from '../db/client.js';
 
@@ -41,8 +42,7 @@ export const templatesRoutes = fp<TemplatesRoutesOptions>(async (app, opts) => {
 
       return reply.status(201).send({ template });
     } catch (err: unknown) {
-      const cause = (err as { cause?: { code?: string } }).cause;
-      if (cause?.code === '23505') {
+      if (getPgErrorCode(err) === '23505') {
         throw new ConflictError('A template with this name already exists for this tenant');
       }
       throw err;
@@ -58,7 +58,7 @@ export const templatesRoutes = fp<TemplatesRoutesOptions>(async (app, opts) => {
     const { locale } = parsed.data;
 
     const where = locale
-      ? and(eq(templates.tenantId, request.tenantId), eq(templates.locale, locale))
+      ? and(eq(templates.tenantId, request.tenantId), sql`lower(${templates.locale}) = ${locale.toLowerCase()}`)
       : eq(templates.tenantId, request.tenantId);
 
     const result = await db.select().from(templates).where(where);
@@ -67,6 +67,7 @@ export const templatesRoutes = fp<TemplatesRoutesOptions>(async (app, opts) => {
 
   // GET /api/templates/:id
   app.get<{ Params: { id: string } }>('/api/templates/:id', async (request) => {
+    assertUuid(request.params.id, 'template id');
     const [template] = await db
       .select()
       .from(templates)
@@ -86,6 +87,7 @@ export const templatesRoutes = fp<TemplatesRoutesOptions>(async (app, opts) => {
 
   // PUT /api/templates/:id
   app.put<{ Params: { id: string } }>('/api/templates/:id', async (request) => {
+    assertUuid(request.params.id, 'template id');
     const parsed = updateTemplateSchema.safeParse(request.body);
     if (!parsed.success) {
       throw new ValidationError('Invalid template data', parsed.error.issues.map((i) => i.message));
@@ -114,16 +116,24 @@ export const templatesRoutes = fp<TemplatesRoutesOptions>(async (app, opts) => {
     }
     updates.updatedAt = new Date();
 
-    const [template] = await db
-      .update(templates)
-      .set(updates)
-      .where(
-        and(
-          eq(templates.id, request.params.id),
-          eq(templates.tenantId, request.tenantId),
-        ),
-      )
-      .returning();
+    let template;
+    try {
+      [template] = await db
+        .update(templates)
+        .set(updates)
+        .where(
+          and(
+            eq(templates.id, request.params.id),
+            eq(templates.tenantId, request.tenantId),
+          ),
+        )
+        .returning();
+    } catch (err: unknown) {
+      if (getPgErrorCode(err) === '23505') {
+        throw new ConflictError('A template with this name, locale, and channel already exists for this tenant');
+      }
+      throw err;
+    }
 
     if (!template) {
       throw new NotFoundError(`Template ${request.params.id} not found`);
@@ -134,6 +144,7 @@ export const templatesRoutes = fp<TemplatesRoutesOptions>(async (app, opts) => {
 
   // DELETE /api/templates/:id
   app.delete<{ Params: { id: string } }>('/api/templates/:id', async (request, reply) => {
+    assertUuid(request.params.id, 'template id');
     // Check exists first (for 404 vs 409 distinction)
     const [existing] = await db
       .select()
@@ -152,10 +163,14 @@ export const templatesRoutes = fp<TemplatesRoutesOptions>(async (app, opts) => {
     try {
       await db
         .delete(templates)
-        .where(eq(templates.id, request.params.id));
+        .where(
+          and(
+            eq(templates.id, request.params.id),
+            eq(templates.tenantId, request.tenantId),
+          ),
+        );
     } catch (err: unknown) {
-      const cause = (err as { cause?: { code?: string } }).cause;
-      if (cause?.code === '23503') {
+      if (getPgErrorCode(err) === '23503') {
         throw new ConflictError('Cannot delete template — it is referenced by one or more rules');
       }
       throw err;
@@ -168,6 +183,7 @@ export const templatesRoutes = fp<TemplatesRoutesOptions>(async (app, opts) => {
   app.post<{ Params: { id: string } }>('/api/templates/:id/preview', {
     config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
   }, async (request) => {
+    assertUuid(request.params.id, 'template id');
     const parsed = previewTemplateSchema.safeParse(request.body);
     if (!parsed.success) {
       throw new ValidationError('Invalid preview data', parsed.error.issues.map((i) => i.message));

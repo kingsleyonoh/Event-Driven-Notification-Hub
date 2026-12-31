@@ -40,7 +40,7 @@ export const templates = pgTable(
     locale: text('locale').notNull().default('en'),
     replyTo: text('reply_to'),
     attachmentsConfig: jsonb('attachments_config').$type<
-      Array<{ filename_template: string; url_field: string }>
+      Array<{ filename_template: string; url_field: string; optional?: boolean }>
     >(),
     headers: jsonb('headers').$type<Record<string, string>>(),
     createdAt: timestamp('created_at').defaultNow().notNull(),
